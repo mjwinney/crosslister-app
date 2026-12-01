@@ -82,6 +82,18 @@ Added `transactionLedger` field to MongoDB aggregation query in `getEbaySoldItem
 
 **Benefit:** Reports now have access to refund information and can filter/analyze returns
 
+#### eBay report presentation
+The eBay report selects orders by sale date and displays orders with a nonzero
+ledger refund separately. Their profit or loss is the ledger net, without
+deducting the purchase price; ledger entries are available in the return details.
+Other orders use ledger net less purchase cost. Without a usable ledger net,
+profit falls back to sale price less purchase cost, fees, and the report's net
+shipping cost. Missing purchase costs are treated as zero and flagged. Refund
+status is unavailable without refund data, so fallback profit may not account for
+refunds. A refund is not necessarily a physical return. Refresh is limited to the
+last 90 days of orders, so older ledger data may be out of date. The PDF uses
+the same grouping and calculations.
+
 ### 3. Database Query (`src/lib/server/DatabaseUtils.ts`)
 
 #### EbayReportRow Type

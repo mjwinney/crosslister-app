@@ -1,4 +1,5 @@
 // Shared by reporting pages, dashboard stats, and PDF routes; keep free of server-only imports.
+import { calculateLedgerProfit } from './soldProfit';
 
 export type ReportPeriod = 'ytd' | 'lastYear';
 export type ReportSortOrder = 'oldest' | 'latest';
@@ -18,8 +19,10 @@ export type ReportRow = {
     addFeeGeneral: number;
     finalShippingCost: number;
     transactionLedger?: {
+        calculationVersion?: number;
         netAmount?: number;
         totalRefunds?: number;
+        transactions?: { description: string; amount: number }[];
     };
 };
 
@@ -41,6 +44,12 @@ export type ReportTotals = {
     fees: number;
     shipping: number;
     missingCogsCount: number;
+};
+
+export type EbayReportLine = ReportLine & {
+    ledgerNet: number | null;
+    refundAmount: number | null;
+    transactions: { description: string; amount: number }[];
 };
 
 const round2 = (value: number) => Math.round(value * 100) / 100 || 0;
@@ -144,20 +153,46 @@ export function getReportRange(
 }
 
 // Shipping is the seller's label cost less what the buyer paid, so it is the negative of finalShippingCost.
-export function buildReportLines(rows: ReportRow[]): ReportLine[] {
-    return rows.map((row) => ({
-        itemId: row.itemId,
-        title: row.title,
-        soldTime: row.soldTime,
-        sales: round2(row.soldPrice),
-        cogs: row.purchasePrice ?? null,
-        fees: round2(row.feePrice + row.addFeeGeneral),
-        shipping: round2(-row.finalShippingCost),
-        missingCogs: !row.purchasePrice
-    }));
+export function buildReportLines(rows: ReportRow[]): EbayReportLine[] {
+    return rows.map((row) => {
+        const ledger = row.transactionLedger;
+        const net = ledger?.netAmount;
+        const refunds = ledger?.totalRefunds;
+        const usableNet = ledger?.calculationVersion === 2 &&
+            typeof net === 'number' && Number.isFinite(net);
+        const usableRefunds = usableNet &&
+            typeof refunds === 'number' && Number.isFinite(refunds);
+
+        return {
+            itemId: row.itemId,
+            title: row.title,
+            soldTime: row.soldTime,
+            sales: round2(row.soldPrice),
+            cogs: row.purchasePrice ?? null,
+            fees: round2(row.feePrice + row.addFeeGeneral),
+            shipping: round2(-row.finalShippingCost),
+            missingCogs: !row.purchasePrice,
+            ledgerNet: usableNet ? net : null,
+            refundAmount: usableRefunds ? Math.abs(refunds) : null,
+            transactions: usableNet ? ledger.transactions ?? [] : []
+        };
+    });
 }
 
-export function sortReportLines(lines: readonly ReportLine[], order: ReportSortOrder): ReportLine[] {
+export function getEbayReportProfit(line: EbayReportLine): number {
+    const ledgerProfit = line.ledgerNet === null ? undefined : calculateLedgerProfit(
+        { netAmount: line.ledgerNet, totalRefunds: line.refundAmount ?? undefined },
+        line.cogs
+    );
+    const profit = ledgerProfit ?? (line.sales - (line.cogs ?? 0) - line.fees - line.shipping);
+    return Number(profit.toFixed(2));
+}
+
+export function summarizeEbayReportProfit(lines: readonly EbayReportLine[]): { profit: number } {
+    return { profit: lines.reduce((total, line) => round2(total + getEbayReportProfit(line)), 0) };
+}
+
+export function sortReportLines<T extends ReportLine>(lines: readonly T[], order: ReportSortOrder): T[] {
     const direction = order === 'oldest' ? 1 : -1;
     return [...lines].sort((a, b) => direction * (a.soldTime.getTime() - b.soldTime.getTime()));
 }

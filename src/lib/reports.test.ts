@@ -1,6 +1,6 @@
 // src/lib/reports.test.ts
 import { describe, expect, it } from 'vitest';
-import { getDashboardDateRanges, getReportRange, sortReportLines, startOfYearInZone, type ReportLine } from './reports';
+import { buildReportLines, getDashboardDateRanges, getEbayReportProfit, getReportRange, sortReportLines, startOfYearInZone, summarizeEbayReportProfit, type ReportLine, type ReportRow } from './reports';
 import { isValidTimezone, resolveTimezone } from './timezones';
 
 describe('getDashboardDateRanges', () => {
@@ -85,6 +85,58 @@ describe('sortReportLines', () => {
     it('handles empty reports', () => {
         expect(sortReportLines([], 'oldest')).toEqual([]);
         expect(sortReportLines([], 'latest')).toEqual([]);
+    });
+});
+
+describe('eBay report profit', () => {
+    const row: ReportRow = {
+        itemId: 'item-1', title: 'Jacket', soldTime: new Date('2026-11-06T00:00:00Z'),
+        soldPrice: 225, purchasePrice: 5, feePrice: 33.05, addFeeGeneral: 10.28, finalShippingCost: -2.39
+    };
+
+    it('uses the ledger net for refunded orders without deducting purchase cost', () => {
+        const [line] = buildReportLines([{
+            ...row,
+            transactionLedger: {
+                calculationVersion: 2, netAmount: -21.17, totalRefunds: -205.30,
+                transactions: [{ description: 'Refund', amount: -205.30 }]
+            }
+        }]);
+        expect(line).toMatchObject({
+            sales: 225, cogs: 5, refundAmount: 205.30, ledgerNet: -21.17,
+            transactions: [{ description: 'Refund', amount: -205.30 }]
+        });
+        expect(getEbayReportProfit(line)).toBe(-21.17);
+        expect(getEbayReportProfit({ ...line, cogs: null, missingCogs: true })).toBe(-21.17);
+    });
+
+    it('deducts purchase cost for non-refunded orders and recalculates edits', () => {
+        const [line] = buildReportLines([{
+            ...row, transactionLedger: { calculationVersion: 2, netAmount: 100, totalRefunds: 0 }
+        }]);
+        expect(getEbayReportProfit(line)).toBe(95);
+        expect(getEbayReportProfit({ ...line, cogs: 10 })).toBe(90);
+        expect(getEbayReportProfit({ ...line, cogs: null, missingCogs: true })).toBe(100);
+    });
+
+    it('uses the sold-page fallback for absent and obsolete ledgers', () => {
+        const lines = buildReportLines([
+            { ...row, transactionLedger: { calculationVersion: 2, netAmount: -21.17, totalRefunds: -205.30 } },
+            { ...row, transactionLedger: { calculationVersion: 2, netAmount: 100, totalRefunds: 0 } },
+            row,
+            { ...row, transactionLedger: { calculationVersion: 2, netAmount: 100 } },
+            { ...row, transactionLedger: { calculationVersion: 1, netAmount: 100, totalRefunds: 0 } },
+            { ...row, purchasePrice: undefined, transactionLedger: { calculationVersion: 2, netAmount: 100, totalRefunds: 0 } }
+        ]);
+        expect(lines.slice(2, 5).map((line) => line.refundAmount)).toEqual([null, null, null]);
+        expect(lines.map(getEbayReportProfit)).toEqual([-21.17, 95, 174.28, 95, 174.28, 100]);
+        expect(summarizeEbayReportProfit(lines)).toEqual({ profit: 617.39 });
+    });
+
+    it('uses zero purchase cost in the fallback and preserves shipping sign', () => {
+        const [line] = buildReportLines([{ ...row, purchasePrice: undefined }]);
+        expect(getEbayReportProfit(line)).toBe(179.28);
+        expect(getEbayReportProfit({ ...line, cogs: 10, shipping: -5 })).toBe(176.67);
     });
 });
 

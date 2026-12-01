@@ -2,17 +2,6 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getEbaySoldItemsForReport } from '$lib/server/DatabaseUtils';
-import { renderReportPdf } from '$lib/server/reportPdf';
-import { buildReportLines, buildReportTotals, getReportRange, parseReportPeriod } from '$lib/reports';
-import { resolveTimezone } from '$lib/timezones';
-
-export const GET: RequestHandler = async ({ url, locals }) => {
-    const userId = locals.session?.userId;
-    if (!userId) {
-        error(401, 'Not signed in');
-    }
-
-    const timeZone = resolveTimezone(locals.user?.timezone);
     const period = parseReportPeriod(url.searchParams.get('period'));
     const range = getReportRange(period, new Date(), timeZone);
 
@@ -22,7 +11,7 @@ export const GET: RequestHandler = async ({ url, locals }) => {
     }
 
     const lines = buildReportLines(soldResult.data);
-    const pdf = await renderReportPdf(range.title, lines, buildReportTotals(lines), timeZone);
+    const pdf = await renderEbayReportPdf(range.title, lines, timeZone);
     const fileName = `ebay-sales-${period}-${range.from.getUTCFullYear()}.pdf`;
 
     return new Response(new Uint8Array(pdf), {
