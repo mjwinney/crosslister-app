@@ -4,6 +4,7 @@
 	import { onMount, tick } from 'svelte';
 	import Pagination from '$lib/components/Pagination.svelte';
 	import { page } from '$app/state';
+	import { calculateLedgerProfit } from '$lib/soldProfit';
 
 	// show overlay while a client-side navigation / load is in progress
 	let isLoading = $state(false);
@@ -112,11 +113,9 @@
 
 	function calculateProfit(order: any, transaction?: any): string {
 		// Use transaction ledger if available (includes refunds and fee credits)
-		if (order.Metadata?.transactionLedger?.netAmount !== undefined) {
-			const purchase = parseFloat(order.Metadata.purchasePrice ? order.Metadata.purchasePrice : '0');
-			const ledgerNet = order.Metadata.transactionLedger.netAmount;
-			const profit = ledgerNet - purchase;
-			return `${formatCurrency(profit.toString())}`;
+		const ledgerProfit = calculateLedgerProfit(order.Metadata?.transactionLedger, order.Metadata?.purchasePrice);
+		if (ledgerProfit !== undefined) {
+			return `${formatCurrency(ledgerProfit.toString())}`;
 		}
 
 		// Fallback to old calculation if ledger not available

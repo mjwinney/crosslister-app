@@ -9,23 +9,11 @@ Updated all pages displaying profit/loss/ROI calculations to use the new transac
 
 #### Profit Calculation Update
 - **OLD:** Used simplified formula: `sold - fee - shipping - purchase`
-- **NEW:** Uses transaction ledger when available: `ledgerNetAmount - purchase`
+- **NEW:** Uses `ledgerNetAmount` for orders with a return, and `ledgerNetAmount - purchase` for other orders when a ledger is available.
 - **Benefit:** Accounts for refunds, return labels, and fee credits
 
-**Implementation:**
-```typescript
-function calculateProfit(order: any, transaction?: any): string {
-  // Use transaction ledger if available (includes refunds and fee credits)
-  if (order.Metadata?.transactionLedger?.netAmount !== undefined) {
-    const purchase = parseFloat(order.Metadata.purchasePrice ? order.Metadata.purchasePrice : '0');
-    const ledgerNet = order.Metadata.transactionLedger.netAmount;
-    const profit = ledgerNet - purchase;
-    return `${formatCurrency(profit.toString())}`;
-  }
-  // Falls back to old calculation if ledger not available
-  ...
-}
-```
+An order is shown as returned when its ledger has a nonzero refund total. Without a
+ledger, the page falls back to the previous calculation.
 
 #### ROI Calculation Improvement
 - Added zero-check to prevent division errors
