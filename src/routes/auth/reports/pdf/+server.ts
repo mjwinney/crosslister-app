@@ -2,7 +2,18 @@
 import { error } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { getEbaySoldItemsForReport } from '$lib/server/DatabaseUtils';
+import { buildReportLines, getReportRange, parseReportPeriod } from '$lib/reports';
+import { renderEbayReportPdf } from '$lib/server/ebayReportPdf';
+import { resolveTimezone } from '$lib/timezones';
+
+export const GET: RequestHandler = async ({ url, locals }) => {
+    const userId = locals.session?.userId;
+    if (!userId) {
+        error(401, 'Not signed in');
+    }
+
     const period = parseReportPeriod(url.searchParams.get('period'));
+    const timeZone = resolveTimezone(locals.user?.timezone);
     const range = getReportRange(period, new Date(), timeZone);
 
     const soldResult = await getEbaySoldItemsForReport(userId, range.from, range.to);
