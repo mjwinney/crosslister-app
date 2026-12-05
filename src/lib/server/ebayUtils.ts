@@ -796,8 +796,8 @@ export async function getTransactions(locals: App.Locals, orderId: string): Prom
 //     };
 // }
 
-export async function getMyEbaySellingActive(locals: App.Locals, page: number = 1): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    console.log(`getMyEbaySellingActive called, using access token: ${locals.ebayAccessToken}, for page: ${page}`);
+export async function getMyEbaySellingActive(locals: App.Locals, page: number = 1, entriesPerPage: number = 20): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
+    console.log(`getMyEbaySellingActive called for page: ${page}`);
 
     const headers = {
         'Content-Type': 'text/xml',
@@ -819,7 +819,7 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
         <ActiveList>
             <Sort>StartTimeDescending</Sort>
             <Pagination>
-                <EntriesPerPage>20</EntriesPerPage>
+                <EntriesPerPage>${entriesPerPage}</EntriesPerPage>
                 <PageNumber>${page}</PageNumber>
             </Pagination>
         </ActiveList>
@@ -845,7 +845,7 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
 
             // The Trading API returns HTTP 200 even on failure (e.g. expired token)
             const ack = jsonData.GetMyeBaySellingResponse?.Ack;
-            if (ack === 'Failure') {
+            if (ack !== 'Success' && ack !== 'Warning') {
                 console.error('getMyEbaySellingActive eBay error:', JSON.stringify(jsonData.GetMyeBaySellingResponse?.Errors));
                 return {
                     status: 401,
@@ -858,7 +858,7 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
                 console.log('No active items found in the response.');
                 return {
                     status: response.status,
-                    data: {}
+                    data: jsonData
                 };
             }
 
@@ -870,16 +870,14 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
                 jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item = [activeItems];
             }
 
-            // Update: Store active items in the database
-            for (const item of jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item) {
+            // Limit parallel metadata writes while avoiding a serial database round trip per item.
+            const processItem = async (item: any): Promise<boolean> => {
                 if (!item.ItemID) {
                     console.error('Active eBay item is missing ItemID');
-                    return { status: 500, data: {} };
+                    return false;
                 }
                 const itemId = String(item.ItemID);
                 const startDate = new Date(item.ListingDetails.StartTime);
-
-                console.log(`GetMyeBaySellingResponse startDate: ${startDate}`);
 
                 const picture = item.PictureDetails?.PictureURL ?? item.PictureURL ?? item.GalleryURL;
                 const status = await updateActiveEbayItem(userId, itemId, {
@@ -889,16 +887,17 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
                 }, true);
                 if (status !== StatusCodes.OK) {
                     console.error(`Failed to insert active eBay item for itemId:${itemId}`);
-                    return {
-                        status: 500,
-                        data: {}
-                    };
+                    return false;
                 }
 
                 // Gather the metadata for the item and combine it into the returned JSON
                 const metadata = await getEbayMetadata(userId, itemId);
 
                 if (!metadata.ok) {
+                    if (metadata.code !== StatusCodes.NotFound) {
+                        console.error(`Failed to retrieve eBay metadata for itemId:${itemId}`, metadata.code);
+                        return false;
+                    }
                     // Create empty metadata object
                     item.Metadata = {};
                 }
@@ -906,6 +905,12 @@ export async function getMyEbaySellingActive(locals: App.Locals, page: number = 
                     // Must have gotten metadata back so combine the data into the item
                     item.Metadata = metadata.data;
                 }
+                return true;
+            };
+            const activePage = jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item;
+            for (let index = 0; index < activePage.length; index += 10) {
+                const results = await Promise.all(activePage.slice(index, index + 10).map(processItem));
+                if (results.some((result) => !result)) return { status: 500, data: {} };
             }
 
             return {
@@ -952,12 +957,11 @@ function extractLegacyEbayItemId(item: any): string {
     return match ? match[1] : rawValue;
 }
 
-export async function findItemsByKeywords(locals: App.Locals, keywords: string, page: number = 1, sortOrder: string = 'newlyListed'): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
+export async function findItemsByKeywords(locals: App.Locals, keywords: string, page: number = 1, sortOrder: string = 'newlyListed', limit: number = 20): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
     console.log(`findItemsByKeywords called with keywords: ${keywords}, page: ${page}, sortOrder: ${sortOrder}`);
 
     // Browse API uses offset-based pagination, not page numbers
     // offset = (page - 1) * limit
-    const limit = 20;
     const offset = (page - 1) * limit;
 
     console.log('findItemsByKeywords locals.ebaySellerUsername:', locals.ebaySellerUsername);
@@ -1058,6 +1062,10 @@ export async function findItemsByKeywords(locals: App.Locals, keywords: string, 
             const metadata = await getEbayMetadata(userId, itemId);
 
             if (!metadata.ok) {
+                if (metadata.code !== StatusCodes.NotFound) {
+                    console.error(`Failed to retrieve eBay metadata for itemId:${itemId}`, metadata.code);
+                    return { status: 500, message: 'Failed to retrieve eBay item metadata' };
+                }
                 // Create empty metadata object
                 item.Metadata = {};
             }
@@ -2967,10 +2975,10 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     const startTime = addItemResponse.StartTime ? new Date(addItemResponse.StartTime) : undefined;
 
     // Move database records to the newly created listing.
-    let replaceStatus = await replaceEbayItemId(locals.session?.userId as string, itemId, newItemId, startTime);
+    let replaceStatus = await replaceEbayItemId(locals.session?.userId as string, itemId, newItemId, startTime, newPrice);
     if (replaceStatus !== StatusCodes.OK) {
         console.error(`relistEbayItemsWithPriceChange: failed to replace itemId ${itemId} with ${newItemId}, retrying once`);
-        replaceStatus = await replaceEbayItemId(locals.session?.userId as string, itemId, newItemId, startTime);
+        replaceStatus = await replaceEbayItemId(locals.session?.userId as string, itemId, newItemId, startTime, newPrice);
     }
     const idSwapped = replaceStatus === StatusCodes.OK;
     if (!idSwapped) {

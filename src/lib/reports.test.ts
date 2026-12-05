@@ -1,7 +1,8 @@
 // src/lib/reports.test.ts
 import { describe, expect, it } from 'vitest';
 import { buildReportLines, getDashboardDateRanges, getEbayReportProfit, getReportRange, sortReportLines, startOfYearInZone, summarizeEbayReportProfit, type ReportLine, type ReportRow } from './reports';
-import { isValidTimezone, resolveTimezone } from './timezones';
+import { formatInventorySyncTime, isValidTimezone, resolveTimezone } from './timezones';
+import { load as loadRootLayout } from '../routes/+layout.server';
 
 describe('getDashboardDateRanges', () => {
     it('includes all of Sunday in the previous week across a daylight-saving transition', () => {
@@ -144,6 +145,25 @@ describe('timezone validation', () => {
     it('accepts IANA names and UTC', () => {
         expect(isValidTimezone('America/Chicago')).toBe(true);
         expect(isValidTimezone('UTC')).toBe(true);
+    });
+
+    describe('inventory sync time', () => {
+        it('receives the saved user timezone from the root layout, with the Chicago default', async () => {
+            const layout = (timezone?: string) => loadRootLayout({
+                locals: { user: timezone ? { timezone } : {} }
+            } as Parameters<typeof loadRootLayout>[0]);
+            expect(await layout('America/Los_Angeles')).toEqual({ userTimezone: 'America/Los_Angeles' });
+            expect(await layout()).toEqual({ userTimezone: 'America/Chicago' });
+        });
+
+        it('uses the user timezone and applies daylight saving time', () => {
+            expect(formatInventorySyncTime('2026-01-15T14:30:00Z', 'America/Los_Angeles')).toBe('01/15/2026, 6:30 AM PST');
+            expect(formatInventorySyncTime('2026-06-15T14:30:00Z', 'America/Los_Angeles')).toBe('06/15/2026, 7:30 AM PDT');
+        });
+
+        it('formats in Chicago when the user has no timezone', () => {
+            expect(formatInventorySyncTime('2026-06-15T14:30:00Z', resolveTimezone(undefined))).toBe('06/15/2026, 9:30 AM CDT');
+        });
     });
 
     it('rejects unknown values', () => {

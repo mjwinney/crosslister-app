@@ -7,7 +7,12 @@ const EbayItemMetadataSchema = new mongoose.Schema({
     listing: {
         title: String,
         pictureURL: String,
-        listedTime: Date
+        thumbnailURL: String,
+        listedTime: Date,
+        currentPrice: String,
+        condition: String,
+        category: String,
+        description: String
     },
     sold: {
         soldPrice: Number,

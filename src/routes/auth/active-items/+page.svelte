@@ -14,6 +14,7 @@
 	import { page } from '$app/state';
 	import DatePicker from '$lib/components/DatePicker.svelte';
 	import { poshmarkTabOpen, poshmarkTabLoggedInUid } from '$lib/stores/poshmark';
+	import { formatInventorySyncTime } from '$lib/timezones';
 	import {
 		DEFAULT_DISCOUNT_PERCENT,
 		DEFAULT_MAX_DISCOUNT_PERCENT,
@@ -21,6 +22,7 @@
 		getRelistDiscountFieldErrors,
 		type RelistDiscountFieldErrors
 	} from '$lib/relistDiscount';
+	import type { PageData } from './$types';
 
 	// show overlay while a client-side navigation / load is in progress
 	let isLoading = $state(false);
@@ -31,16 +33,41 @@
 	let searchResults = $state<any>(null);
 	let searchQuery = $state<string>('');
 
-	let { data } = $props();
+	type SnapshotPageData = Omit<PageData, 'post'> & {
+		post: PageData['post'] & {
+			hasSnapshot: boolean;
+			syncedAt: string | null;
+			syncInProgress: boolean;
+		};
+	};
+	type SyncResponse = {
+		status: 'in_progress' | 'complete' | 'busy';
+		page: number;
+		totalPages: number | null;
+		syncedAt: string | null;
+	};
+
+	let { data }: { data: SnapshotPageData } = $props();
+
+	let syncing = $state(false);
+	let syncError = $state('');
+	let syncPage = $state(0);
+	let syncTotalPages = $state<number | null>(null);
+	let syncBusy = $state(false);
+	let completedSyncedAt = $state<string | null>(null);
+	let lastSyncedAt = $derived(completedSyncedAt ?? data.post.syncedAt);
+	let syncController: AbortController | undefined;
+	let destroyed = false;
 
 	let normalizedItems = $derived(data.post?.normalizedItems ?? []);
 	let totalItems = $derived(data.post?.totalItems ?? 0);
 	let totalNumberOfPages = $derived(Math.max(1, Math.ceil((data.post?.totalItems ?? 0) / 20)));
+	let sortOrder = $derived(data.post.sortOrder);
 	// console.log('normalizedItems:', JSON.stringify(normalizedItems));
 	// console.log('Page props data:', JSON.stringify(data));
 	let editableItems = $state<any[]>([]); // Local writable copy for editing
 	$effect(() => {
-  		editableItems = normalizedItems; // keep in sync when derived changes
+		editableItems = normalizedItems; // keep in sync when derived changes
 	});
 
 	onMount(() => {
@@ -58,9 +85,103 @@
 		relistClockInterval = setInterval(() => {
 			relistClock = Date.now();
 		}, 60_000);
+
+		if (!data.post.hasSnapshot || data.post.syncInProgress) {
+			void syncInventory();
+		}
 	});
 
 	let relistClockInterval: ReturnType<typeof setInterval> | undefined;
+
+	function waitForSyncRetry(signal: AbortSignal): Promise<void> {
+		return new Promise((resolve) => {
+			if (signal.aborted) {
+				resolve();
+				return;
+			}
+			const finish = () => {
+				clearTimeout(timer);
+				signal.removeEventListener('abort', finish);
+				resolve();
+			};
+			const timer = setTimeout(finish, 2000);
+			signal.addEventListener('abort', finish, { once: true });
+		});
+	}
+
+	async function syncInventory() {
+		if (syncing || destroyed) return;
+		syncing = true;
+		syncError = '';
+		syncPage = 0;
+		syncTotalPages = null;
+		syncBusy = false;
+		const controller = new AbortController();
+		syncController = controller;
+		let action: 'start' | 'continue' = 'start';
+
+		try {
+			while (!controller.signal.aborted) {
+				const response = await fetch('/auth/active-items/sync', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ action }),
+					signal: controller.signal
+				});
+				const result: unknown = await response.json().catch(() => null);
+				if (controller.signal.aborted) return;
+				if (!response.ok) {
+					const message = result && typeof result === 'object' && 'message' in result
+						&& typeof result.message === 'string' && result.message.trim()
+						? result.message
+						: `Inventory sync failed (HTTP ${response.status}).`;
+					throw new Error(message);
+				}
+				if (!result || typeof result !== 'object' || !('status' in result)
+					|| !['in_progress', 'complete', 'busy'].includes(String(result.status))
+					|| !('page' in result) || typeof result.page !== 'number'
+					|| !('totalPages' in result) || (result.totalPages !== null && typeof result.totalPages !== 'number')
+					|| !('syncedAt' in result) || (result.syncedAt !== null && typeof result.syncedAt !== 'string')) {
+					throw new Error('The inventory sync returned an invalid response.');
+				}
+				const progress = result as SyncResponse;
+				syncPage = progress.page;
+				syncTotalPages = progress.totalPages;
+				syncBusy = progress.status === 'busy';
+
+				if (progress.status === 'complete') {
+					completedSyncedAt = progress.syncedAt;
+					const target = new URL(page.url);
+					target.searchParams.set('page', '1');
+					if (target.href === page.url.href) {
+						await invalidateAll();
+					} else {
+						await goto(
+							`${resolve('/auth/active-items')}${target.search}${target.hash}`,
+							{ replaceState: true, invalidateAll: true }
+						);
+					}
+					if (!controller.signal.aborted) completedSyncedAt = null;
+					return;
+				}
+				action = 'continue';
+				if (progress.status === 'busy') {
+					await waitForSyncRetry(controller.signal);
+				}
+			}
+		} catch (error) {
+			if (!controller.signal.aborted) {
+				syncError = error instanceof Error && error.message.trim()
+					? error.message
+					: 'Inventory sync failed unexpectedly.';
+			}
+		} finally {
+			if (!controller.signal.aborted) {
+				syncing = false;
+				syncController = undefined;
+			}
+		}
+	}
 
 	function relistDaysRemaining(relistAt: unknown, currentTime: number): number {
 		const relistTimestamp = relistAt instanceof Date
@@ -275,6 +396,8 @@
 	});
 
 	onDestroy(() => {
+		destroyed = true;
+		syncController?.abort();
 		if (relistClockInterval) clearInterval(relistClockInterval);
 		initialized = false;
 	});
@@ -298,14 +421,44 @@
 		}
 	}
 
+	function activeItemsQuery(pageNumber: number, sort: 'newest' | 'oldest', search: string | null) {
+		const params = new URLSearchParams();
+		if (search) params.set('search', search);
+		params.set('page', String(pageNumber));
+		params.set('sort', sort);
+		return params.toString();
+	}
+
+	async function navigateActiveItems(query: string, replaceState = true) {
+		const target = new URL(`${resolve('/auth/active-items')}?${query}`, page.url);
+		if (target.href === page.url.href) {
+			await invalidateAll();
+		} else {
+			await goto(`${resolve('/auth/active-items')}?${query}`, { replaceState });
+		}
+	}
+
+	async function handleSortChange(event: Event & { currentTarget: HTMLSelectElement }) {
+		const select = event.currentTarget;
+		const sort = select.value === 'oldest' ? 'oldest' : 'newest';
+		isLoading = true;
+		try {
+			await navigateActiveItems(activeItemsQuery(1, sort, page.url.searchParams.get('search')), false);
+		} catch (error) {
+			select.value = sortOrder;
+			console.error('Error changing sort order:', error);
+		} finally {
+			isLoading = false;
+		}
+	}
+
 	async function handleSearch(query: string) {
 		console.log('handleSearch called with query:', query);
 		searchQuery = query;
 		isLoading = true;
 
 		try {
-			await goto(`${resolve('/auth/active-items')}?search=${encodeURIComponent(query)}&page=1`, { replaceState: true });
-			await invalidateAll();
+			await navigateActiveItems(activeItemsQuery(1, sortOrder, query));
 			await tick();
 			const container = document.querySelector('.items-container') as HTMLElement | null;
 
@@ -329,8 +482,7 @@
 		isLoading = true;
 
 		try {
-			await goto(`${resolve('/auth/active-items')}?page=1`, { replaceState: true });
-			await invalidateAll();
+			await navigateActiveItems(activeItemsQuery(1, sortOrder, null));
 			await tick();
 			const container = document.querySelector('.items-container') as HTMLElement | null;
 
@@ -351,28 +503,26 @@
 
 		isLoading = true;
 
-		currentPage = newPage;
-		const searchParam = page.url.searchParams.get('search');
-		const queryString = searchParam ? `?search=${encodeURIComponent(searchParam)}&page=${newPage}` : `?page=${newPage}`;
-		await goto(`${resolve('/auth/active-items')}${queryString}`, { replaceState: true });
-        await invalidateAll();
-        await tick();
-        const container = document.querySelector('.items-container') as HTMLElement | null;
+		try {
+			const searchParam = page.url.searchParams.get('search');
+			await navigateActiveItems(activeItemsQuery(newPage, sortOrder, searchParam));
+			await tick();
+			const container = document.querySelector('.items-container') as HTMLElement | null;
 
-        if (container) {
-            container.scrollTo({ top: 0, behavior: 'smooth' });
-        } else if (typeof window !== 'undefined') {
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-
-        isLoading = false;
+			if (container) {
+				container.scrollTo({ top: 0, behavior: 'smooth' });
+			} else if (typeof window !== 'undefined') {
+				window.scrollTo({ top: 0, behavior: 'smooth' });
+			}
+		} catch (error) {
+			console.error('Error changing page:', error);
+		} finally {
+			isLoading = false;
+		}
     }
 
     // Figure out pagination
-    let currentPage = $state(parseInt(page.url.searchParams.get('page') || '1', 10));
-    $effect(() => {
-        currentPage = parseInt(page.url.searchParams.get('page') || '1', 10);
-    });
+    let currentPage = $derived(parseInt(page.url.searchParams.get('page') || '1', 10));
 
     let marketplaces = $derived([
         {
@@ -403,18 +553,65 @@
 
  <div class="items-container">
 	<div class="items-header mb-3 gap-3">
-		<h2 class="mb-0">Active Items ({totalItems})</h2>
+		<div class="heading-row">
+			<h2 class="mb-0">Active Items ({totalItems})</h2>
+			<div class="sync-controls">
+				<div class="auth-muted sync-time">
+					{#if lastSyncedAt}
+						Last synced: <time datetime={lastSyncedAt}>{formatInventorySyncTime(lastSyncedAt, data.userTimezone)}</time>
+					{:else}
+						Not synced yet
+					{/if}
+				</div>
+				<button type="button" class="sync-button" onclick={syncInventory} disabled={syncing}>
+					{syncing ? 'Refreshing inventory…' : 'Refresh inventory'}
+				</button>
+			</div>
+		</div>
+		<SearchBar placeholder="Search items..." onSearch={handleSearch} onClear={handleClearSearch} />
 		{#if editableItems.length !== 0}
 			<Pagination page={currentPage} totalPages={totalNumberOfPages} onPageChange={handlePageChange} />
-			<SearchBar placeholder="Search items..." onSearch={handleSearch} onClear={handleClearSearch} />
+		{/if}
+		<div class="sort-control">
+			<label for="active-items-sort">Order by</label>
+			<select id="active-items-sort" value={sortOrder} onchange={handleSortChange}>
+				<option value="newest">Listed date: newest</option>
+				<option value="oldest">Listed date: oldest</option>
+			</select>
+		</div>
+		{#if editableItems.length !== 0}
 			<div class="auth-muted">
 				Showing {currentPage} of {totalNumberOfPages} pages
 			</div>
 		{/if}
 	</div>
+	{#if syncing}
+		<div class="sync-status" role="status" aria-live="polite">
+			{#if syncBusy}
+				Another inventory sync is working. Retrying shortly…
+			{:else if syncPage > 0}
+				Syncing inventory: page {syncPage}{syncTotalPages !== null ? ` of ${syncTotalPages}` : ''}…
+			{:else}
+				Starting inventory sync…
+			{/if}
+			{#if data.post.hasSnapshot} Your existing inventory remains available. {/if}
+		</div>
+	{/if}
+	{#if syncError}
+		<div class="sync-error" role="alert">
+			<p>Inventory sync failed: {syncError}</p>
+			<button type="button" class="sync-button" onclick={syncInventory}>Retry sync</button>
+		</div>
+	{/if}
 	{#if editableItems.length === 0}
 		<div class="empty-state">
-			<p class="auth-muted">No items found</p>
+			{#if !data.post.hasSnapshot}
+				<p class="auth-muted">
+					{syncing ? 'Your inventory will appear here when the first sync completes.' : 'No inventory snapshot yet. Start or retry the sync to load your items.'}
+				</p>
+			{:else}
+				<p class="auth-muted">No items found</p>
+			{/if}
 		</div>
 	{:else}
 		<div class="items-list">
@@ -582,7 +779,35 @@
 	}
 	.items-container > * { position: relative; z-index: 1; }
 	.items-container > .items-header { flex-wrap: wrap; padding: 0.25rem 0 1rem; }
-	.items-container h2 { font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: 0; }
+	.heading-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; width: 100%; }
+	.items-container > .items-header .heading-row h2 { width: auto; min-width: 0; overflow-wrap: anywhere; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: 0; }
+	.sync-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.75rem; margin-left: auto; min-width: 0; max-width: 100%; }
+	.sync-time { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+	.sync-controls .sync-button { flex-shrink: 0; max-width: 100%; overflow-wrap: anywhere; }
+	.sync-button {
+		min-height: 38px;
+		padding: 0.375rem 0.75rem;
+		border: 1px solid var(--auth-border, rgba(148, 163, 184, 0.25));
+		border-radius: 6px;
+		color: var(--auth-text, #edf6ff);
+		background: var(--auth-input-bg, #0f172a);
+		cursor: pointer;
+	}
+	.sync-button:disabled { cursor: wait; opacity: 0.65; }
+	.sync-button:focus-visible { outline: 2px solid var(--auth-accent-2, #22d3ee); outline-offset: 2px; }
+	.sync-status, .sync-error { margin-bottom: 1rem; }
+	.sync-error { color: var(--auth-danger, #fca5a5); }
+	.sync-error p { margin: 0 0 0.5rem; }
+	.sort-control { display: flex; align-items: center; gap: 0.5rem; }
+	.sort-control select {
+		min-height: 38px;
+		padding: 0.375rem 0.75rem;
+		border: 1px solid var(--auth-border, rgba(148, 163, 184, 0.25));
+		border-radius: 6px;
+		color: var(--auth-text, #edf6ff);
+		background: var(--auth-input-bg, #0f172a);
+	}
+	.sort-control select:focus-visible { outline: 2px solid var(--auth-accent-2, #22d3ee); outline-offset: 2px; }
 
 	.item-row {
 		gap: 0.75rem;
@@ -643,6 +868,5 @@
 	@media (max-width: 576px) {
 		.items-container { padding: 1rem 0.75rem; }
 		.items-container > .items-header { gap: 0.75rem; }
-		.items-container h2 { width: 100%; }
 	}
 </style>

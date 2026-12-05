@@ -15,3 +15,15 @@ export function isValidTimezone(value: unknown): value is string {
 export function resolveTimezone(value: unknown): string {
     return isValidTimezone(value) ? value : DEFAULT_TIMEZONE;
 }
+
+export function formatInventorySyncTime(value: string, timeZone: string): string {
+    return new Intl.DateTimeFormat('en-US', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'short'
+    }).format(new Date(value));
+}

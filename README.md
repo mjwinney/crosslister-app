@@ -37,6 +37,14 @@ You can preview the production build with `npm run preview`.
 
 > To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
 
+## eBay active inventory
+
+The active-items page creates an inventory snapshot on the first visit. Keep the page open until the initial sync completes; an interrupted sync resumes or restarts on the next visit. Sorting, paging, and title search use the saved snapshot rather than querying eBay. Use **Refresh inventory** to sync again; the previous snapshot stays available until the refresh succeeds. Listings and prices can be stale between refreshes.
+
+Snapshots and sync progress are stored per user in `ebay_active_inventory` and `ebay_active_inventory_sync`. A sync retrieves active listings in pages of 200, and refuses to publish incomplete results or inventories at eBay's 25,000-item response limit. On success, obsolete snapshots for that user are removed; unfinished snapshots use expiry as a fallback. Only one sync page per user is processed at a time; application-wide eBay quota management requires a separate shared rate limiter.
+
+The inventory snapshot stores active membership and indexed original-listing dates; listing details such as title, price, and images are stored in `ebayitemmetadatas`. Existing snapshots with duplicated details remain readable and are replaced on the next successful refresh. Listing metadata can update during a refresh even if that refresh does not complete.
+
 ## Migrate eBay items
 
 eBay items remain in `ebayitemmetadatas`, keyed by `userId` and `itemId`. Listing details are embedded in `listing`, sale details in `sold`, and purchase and relist fields remain at the top level. The app can read both the old and new layouts while users are migrated. `ebaysolds` is a separate per-user sync checkpoint and is not changed.

@@ -8,6 +8,7 @@ import { EbayReportSync } from './models/ebay-report-sync';
 import { PoshmarkItemMetadata } from './models/poshmark-item-metadata';
 import { getRelistAt } from '$lib/relistSchedule';
 import { getDashboardDateRanges } from '$lib/reports';
+import type { Document } from 'mongodb';
 
 let cachedDb: mongoose.Connection | null = null; // Cache for the database connection
 
@@ -232,6 +233,11 @@ export type MetaDataModel = {
     finalShippingCost?: number,
     transactionLedger?: TransactionLedger,
     title?: string,
+    listingThumbnailURL?: string,
+    listingPrice?: string,
+    listingCondition?: string,
+    listingCategory?: string,
+    listingDescription?: string,
     originalListedAt?: Date | string | null,
     currentListedAt?: Date | string | null,
     relistEnabled?: boolean,
@@ -417,7 +423,7 @@ export async function markRelistFailure(userId: string, itemId: string, reason: 
 }
 
 // A relist creates a new eBay listing, so the item id must move in both collections.
-export async function replaceEbayItemId(userId: string, oldItemId: string, newItemId: string, startTime?: Date): Promise<StatusCodes>
+export async function replaceEbayItemId(userId: string, oldItemId: string, newItemId: string, startTime?: Date, newPrice?: number): Promise<StatusCodes>
 {
     await connectToDatabase();
 
@@ -432,7 +438,8 @@ export async function replaceEbayItemId(userId: string, oldItemId: string, newIt
             {
                 $set: {
                     itemId: newItemId,
-                    ...(startTime ? { currentListedAt: startTime, 'listing.listedTime': startTime } : {})
+                    ...(startTime ? { currentListedAt: startTime, 'listing.listedTime': startTime } : {}),
+                    ...(newPrice !== undefined ? { 'listing.currentPrice': String(newPrice) } : {})
                 }
             }
         );
@@ -441,6 +448,17 @@ export async function replaceEbayItemId(userId: string, oldItemId: string, newIt
             { userId, itemId: oldItemId },
             { $set: { itemId: newItemId, ...(startTime ? { StartTime: startTime } : {}) } }
         );
+
+        await cachedDb.db.collection('ebay_active_inventory').updateMany(
+            { userId, itemId: oldItemId },
+            { $set: { itemId: newItemId } }
+        );
+        if (newPrice !== undefined) {
+            await cachedDb.db.collection('ebay_active_inventory').updateMany(
+                { userId, itemId: newItemId, price: { $exists: true } },
+                { $set: { price: String(newPrice) } }
+            );
+        }
 
         console.log(`replaceEbayItemId: ${oldItemId} -> ${newItemId} user ${userId}, metadata matched=${metadataResult.matchedCount}`);
         return StatusCodes.OK;
@@ -672,14 +690,23 @@ export async function getEbayMetadata(userId: string, itemId: string) : Promise<
         return { ok: false, code: StatusCodes.NotFound };
     }
 
-    return { ok: true, data: {
+    return { ok: true, data: mapEbayMetadata(metaData) };
+}
+
+function mapEbayMetadata(metaData: Document): MetaDataModel {
+    return {
         purchasePrice: metaData?.purchasePrice ?? undefined,
         purchaseDate: metaData?.purchaseDate || undefined,
         purchaseLocation: metaData?.purchaseLocation || undefined,
         storageLocation: metaData?.storageLocation || undefined,
         title: metaData.listing?.title ?? metaData.title ?? undefined,
         pictureURL: metaData.listing?.pictureURL ?? metaData.pictureURL ?? undefined,
+        listingThumbnailURL: metaData.listing?.thumbnailURL ?? undefined,
         listedTime: metaData.listing?.listedTime ?? metaData.listedTime ?? undefined,
+        listingPrice: metaData.listing?.currentPrice ?? undefined,
+        listingCondition: metaData.listing?.condition ?? undefined,
+        listingCategory: metaData.listing?.category ?? undefined,
+        listingDescription: metaData.listing?.description ?? undefined,
         soldTime: metaData.sold?.soldTime ?? metaData.soldTime ?? undefined,
         soldPrice: metaData.sold?.soldPrice ?? metaData.soldPrice ?? undefined,
         feePrice: metaData.sold?.feePrice ?? metaData.feePrice ?? undefined,
@@ -698,7 +725,16 @@ export async function getEbayMetadata(userId: string, itemId: string) : Promise<
         relistDiscountMaxPercent: metaData.relistDiscountMaxPercent === undefined ? 20 : metaData.relistDiscountMaxPercent ?? undefined,
         relistDiscountBasePrice: metaData?.relistDiscountBasePrice ?? undefined,
         relistDiscountLastPrice: metaData?.relistDiscountLastPrice ?? undefined
-    }};
+    };
+}
+
+export async function getEbayMetadataForItems(userId: string, itemIds: string[]): Promise<Map<string, MetaDataModel>> {
+    if (!itemIds.length) return new Map();
+    const connection = await connectToDatabase();
+    if (!connection.db) throw new Error('No database connection available');
+    const metadata = await connection.db.collection('ebayitemmetadatas')
+        .find({ userId, itemId: { $in: itemIds } }).toArray();
+    return new Map(metadata.map((item) => [String(item.itemId), mapEbayMetadata(item)]));
 }
 
 export type MetaDataSummary = {
