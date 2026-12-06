@@ -7,7 +7,13 @@ import { env } from '$env/dynamic/private';
 
 await startTestMongo();
 const database = await import('./DatabaseUtils');
-const { getMyEbayOrders, getMyEbayOrdersDates, getMyEbaySellingActive, buildTransactionLedger } = await import('./ebayUtils');
+const {
+	getMyEbayOrders,
+	getMyEbayOrdersDates,
+	getMyEbaySellingActive,
+	syncEbayOrdersForRange,
+	buildTransactionLedger
+} = await import('./ebayUtils');
 const { migrateEbayItems } = await import('./migrate-ebay-items.mjs');
 const client = new MongoClient(process.env.TEST_MONGODB_URI!);
 const execFileAsync = promisify(execFile);
@@ -16,6 +22,31 @@ const listedTime = new Date('2026-01-02T00:00:00Z');
 const soldTime = new Date('2026-02-02T00:00:00Z');
 const from = new Date('2026-02-01T00:00:00Z');
 const to = new Date('2026-02-28T00:00:00Z');
+
+function fulfillmentOrder(
+	orderId: string,
+	itemIds: string[],
+	options: { soldPrice?: string; shipping?: string; paidTime?: string; buyerId?: string } = {}
+) {
+	const paidTime = options.paidTime ?? soldTime.toISOString();
+	return {
+		orderId,
+		creationDate: paidTime,
+		orderPaymentStatus: 'PAID',
+		buyer: options.buyerId ? { legacyUserId: options.buyerId } : undefined,
+		paymentSummary: { payments: [{ paymentStatus: 'PAID', paymentDate: paidTime }] },
+		pricingSummary: { deliveryCost: { value: options.shipping ?? '4' } },
+		lineItems: itemIds.map((itemId) => ({
+			legacyItemId: itemId,
+			title: 'Sold listing',
+			lineItemCost: { value: options.soldPrice ?? '20' }
+		}))
+	};
+}
+
+function fulfillmentOrdersResponse(orders: ReturnType<typeof fulfillmentOrder>[], total = orders.length) {
+	return Response.json({ total, orders });
+}
 
 beforeAll(async () => {
 	await client.connect();
@@ -36,11 +67,13 @@ describe('sold page order trace', () => {
 	it('logs only the selected item and financial fields when tracing is enabled', async () => {
 		env.EBAY_ORDER_TRACE_ITEM_ID = '147655690984';
 		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><BuyerUserID>private-buyer</BuyerUserID><ReturnStatus>RETURNED</ReturnStatus><TransactionArray><Transaction><Item><ItemID>147655690984</ItemID></Item><TransactionPrice>42.99</TransactionPrice></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['147655690984'], {
+					soldPrice: '42.99', buyerId: 'private-buyer'
+				})]);
+			}
 			if (name === 'GetItem') return new Response(
 				'<GetItemResponse><Item><ItemID>147655690984</ItemID><ListingDetails><StartTime>2026-01-02T00:00:00Z</StartTime></ListingDetails></Item></GetItemResponse>'
 			);
@@ -48,16 +81,26 @@ describe('sold page order trace', () => {
 				transactionType: 'REFUND', bookingEntry: 'DEBIT', amount: { value: '42.99', currency: 'USD' },
 				buyer: 'private-buyer'
 			}] });
-		}));
+		});
+		vi.stubGlobal('fetch', fetchMock);
 		const result = await getMyEbayOrders({ ebayAccessToken: 'test-token', session: { userId } } as App.Locals, 1);
 		expect(result.status).toBe(200);
+		const orderCall = fetchMock.mock.calls.find(([url]) => url.includes('/sell/fulfillment/v1/order'));
+		expect(orderCall).toBeDefined();
+		const [orderUrl, orderInit] = orderCall!;
+		const requestUrl = new URL(orderUrl);
+		expect(requestUrl.searchParams.get('filter')).toContain('creationdate:[');
+		expect(requestUrl.searchParams.get('limit')).toBe('20');
+		expect(requestUrl.searchParams.get('offset')).toBe('0');
+		expect(orderInit?.method).toBe('GET');
+		expect(new Headers(orderInit?.headers).get('Authorization')).toBe('Bearer test-token');
 		expect(log).toHaveBeenCalledWith('[eBay order trace] Checking item 147655690984 on Sold page 1.');
 		const traceCall = log.mock.calls.find((args) => args[0] === '[eBay order trace]');
 		expect(traceCall).toBeDefined();
 		const trace = String(traceCall?.[1]);
 		expect(JSON.parse(trace)).toMatchObject({
 			itemId: '147655690984',
-			order: { orderId: 'order-1', returnStatus: 'RETURNED' },
+			order: { orderId: 'order-1' },
 			finance: { status: 200, total: 1, transactions: [{ transactionType: 'REFUND', bookingEntry: 'DEBIT' }] }
 		});
 		expect(trace).not.toContain('private-buyer');
@@ -67,11 +110,11 @@ describe('sold page order trace', () => {
 	it('does not log financial details when tracing is disabled', async () => {
 		env.EBAY_ORDER_TRACE_ITEM_ID = '';
 		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345'])]);
+			}
 			if (name === 'GetItem') return new Response('<GetItemResponse><Item><ItemID>12345</ItemID></Item></GetItemResponse>');
 			return Response.json({ transactions: [] });
 		}));
@@ -273,11 +316,13 @@ describe('embedded eBay data', () => {
 	});
 
 	it('waits for order details and finances to be embedded before returning', async () => {
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><PaidTime>2026-02-02T00:00:00Z</PaidTime><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item><TransactionPrice>20</TransactionPrice><ActualShippingCost>4</ActualShippingCost></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345'], {
+					soldPrice: '20', shipping: '4', paidTime: '2026-02-02T00:00:00Z'
+				})]);
+			}
 			if (name === 'GetItem') return new Response(
 				'<GetItemResponse><Item><Title>Sold listing</Title><PictureDetails><PictureURL>https://example.test/sold.jpg</PictureURL></PictureDetails><ListingDetails><StartTime>2026-01-02T00:00:00Z</StartTime></ListingDetails></Item></GetItemResponse>'
 			);
@@ -292,6 +337,62 @@ describe('embedded eBay data', () => {
 			listing: { title: 'Sold listing', listedTime, pictureURL: 'https://example.test/sold.jpg' },
 			sold: { soldTime, soldPrice: 20, feePrice: 3, shippingLabelCost: 2, finalShippingCost: 2 }
 		});
+	});
+
+	it('paginates Fulfillment orders using the returned page length as the next offset', async () => {
+		const orderRequests: URL[] = [];
+		const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				const requestUrl = new URL(url);
+				orderRequests.push(requestUrl);
+				const order = requestUrl.searchParams.get('offset') === '0'
+					? fulfillmentOrder('order-1', ['12345'])
+					: fulfillmentOrder('order-2', ['67890']);
+				return fulfillmentOrdersResponse([order], 2);
+			}
+			if (name === 'GetItem') return new Response('<GetItemResponse><Item><Title>Sold listing</Title></Item></GetItemResponse>');
+			return Response.json({ transactions: [] });
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const locals = { ebayAccessToken: 'test-token', session: { userId } } as App.Locals;
+
+		expect((await getMyEbayOrdersDates(locals, to, from)).status).toBe(200);
+		expect(orderRequests.map((requestUrl) => requestUrl.searchParams.get('offset'))).toEqual(['0', '1']);
+		expect(orderRequests[0].searchParams.get('filter')).toContain(from.toISOString());
+		expect(orderRequests[0].searchParams.get('filter')).toContain(to.toISOString());
+		expect(await database.getEbayMetadata(userId, '12345')).toMatchObject({ ok: true });
+		expect(await database.getEbayMetadata(userId, '67890')).toMatchObject({ ok: true });
+	});
+
+	it('keeps current-time requests within the Fulfillment date limits and accepts an empty result', async () => {
+		const now = new Date();
+		const fetchMock = vi.fn(async (_url: string) => Response.json({ total: 0 }));
+		vi.stubGlobal('fetch', fetchMock);
+		const locals = { ebayAccessToken: 'test-token', session: { userId } } as App.Locals;
+		const olderThanTwoYears = new Date(now.getTime() - 800 * 24 * 60 * 60 * 1000);
+
+		expect((await getMyEbayOrdersDates(locals, now, olderThanTwoYears)).status).toBe(200);
+		const requestUrl = new URL(String(fetchMock.mock.calls[0][0]));
+		const filter = requestUrl.searchParams.get('filter')!;
+		expect(filter.endsWith('..]')).toBe(true);
+		const start = new Date(filter.slice('creationdate:['.length).split('..')[0]);
+		expect(now.getTime() - start.getTime()).toBeLessThan(730 * 24 * 60 * 60 * 1000);
+	});
+
+	it('logs an eBay HTTP error code without exposing its response body or token', async () => {
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+			errors: [{ errorId: 12345, message: 'private details and test-token' }]
+		}, { status: 400 })));
+		const locals = { ebayAccessToken: 'test-token', session: { userId } } as App.Locals;
+
+		expect(await getMyEbayOrdersDates(locals, to, from)).toMatchObject({ status: 400 });
+		expect(error).toHaveBeenCalledWith('Fulfillment getOrders failed:', { status: 400, errorIds: [12345] });
+		const output = JSON.stringify([...log.mock.calls, ...error.mock.calls]);
+		expect(output).not.toContain('test-token');
+		expect(output).not.toContain('private details');
 	});
 
 	it('stores listing and sale fields separately and reads them in reports and summaries', async () => {
@@ -332,6 +433,28 @@ describe('embedded eBay data', () => {
 });
 
 describe('transaction ledger', () => {
+	it('syncs seller sales from Fulfillment API orders', async () => {
+		const financeTransactions = [{
+			transactionType: 'SALE',
+			transactionDate: soldTime.toISOString(),
+			bookingEntry: 'CREDIT',
+			amount: { value: '20.00', currency: 'USD' }
+		}];
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345'])]);
+			}
+			return Response.json({ transactions: financeTransactions });
+		}));
+		const locals = { ebayAccessToken: 'test-token', session: { userId } } as App.Locals;
+
+		expect(await syncEbayOrdersForRange(locals, from, to)).toEqual({ ok: true, synced: 1 });
+		expect(await database.getEbayMetadata(userId, '12345')).toMatchObject({
+			ok: true,
+			data: { title: 'Sold listing', soldPrice: 20, soldTime, transactionLedger: { netAmount: 20 } }
+		});
+	});
+
 	it('builds a ledger from a simple sale with fees', async () => {
 		const transactions = [
 			{
@@ -500,11 +623,11 @@ describe('transaction ledger', () => {
 			{ transactionType: 'NON_SALE_CHARGE', bookingEntry: 'DEBIT', feeType: 'AD_FEE', amount: { value: '10.28', currency: 'USD' } },
 			{ transactionType: 'SALE', bookingEntry: 'CREDIT', amount: { value: '204.90', currency: 'USD' }, totalFeeAmount: { value: '33.05', currency: 'USD' } }
 		];
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				`<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><TransactionArray><Transaction><Item><ItemID>${itemId}</ItemID></Item><TransactionPrice>225</TransactionPrice></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>`
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', [itemId], { soldPrice: '225' })]);
+			}
 			if (name === 'GetItem') return new Response('<GetItemResponse><Item><ItemID>147655690984</ItemID></Item></GetItemResponse>');
 			return Response.json({ total: transactions.length, transactions });
 		}));
@@ -533,9 +656,9 @@ describe('transaction ledger', () => {
 	it('fetches all Finance pages before saving an order ledger', async () => {
 		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-2</OrderID><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-2', ['12345'])]);
+			}
 			if (name === 'GetItem') return new Response('<GetItemResponse><Item><ItemID>12345</ItemID></Item></GetItemResponse>');
 			if (new URL(url, 'https://example.test/').searchParams.get('offset') === '2') return Response.json({
 				total: 3, transactions: [{ transactionType: 'REFUND', bookingEntry: 'DEBIT', amount: { value: '5.00' } }]
@@ -568,9 +691,9 @@ describe('transaction ledger', () => {
 		vi.spyOn(console, 'error').mockImplementation(() => {});
 		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345'])]);
+			}
 			if (name === 'GetItem') return new Response('<GetItemResponse><Item><ItemID>12345</ItemID></Item></GetItemResponse>');
 			if (new URL(url, 'https://example.test/').searchParams.has('offset')) {
 				return Response.json({ error: 'unavailable' }, { status: 503 });
@@ -590,11 +713,11 @@ describe('transaction ledger', () => {
 
 	it('does not assign an order-level ledger to a multi-item order', async () => {
 		vi.spyOn(console, 'warn').mockImplementation(() => {});
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item></Transaction><Transaction><Item><ItemID>67890</ItemID></Item></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345', '67890'])]);
+			}
 			if (name === 'GetItem') return new Response('<GetItemResponse><Item><ItemID>12345</ItemID></Item></GetItemResponse>');
 			return Response.json({ transactions: [{ transactionType: 'SALE', bookingEntry: 'CREDIT', amount: { value: '20' } }] });
 		}));
@@ -611,11 +734,13 @@ describe('transaction ledger', () => {
 	});
 
 	it('embeds transaction ledger in order metadata', async () => {
-		vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			const name = new Headers(init?.headers).get('X-EBAY-API-CALL-NAME');
-			if (name === 'GetOrders') return new Response(
-				'<GetOrdersResponse><OrderArray><Order><OrderID>order-1</OrderID><PaidTime>2026-02-02T00:00:00Z</PaidTime><TransactionArray><Transaction><Item><ItemID>12345</ItemID></Item><TransactionPrice>50</TransactionPrice><ActualShippingCost>8</ActualShippingCost></Transaction></TransactionArray></Order></OrderArray></GetOrdersResponse>'
-			);
+			if (url.includes('/sell/fulfillment/v1/order')) {
+				return fulfillmentOrdersResponse([fulfillmentOrder('order-1', ['12345'], {
+					soldPrice: '50', shipping: '8', paidTime: '2026-02-02T00:00:00Z'
+				})]);
+			}
 			if (name === 'GetItem') return new Response(
 				'<GetItemResponse><Item><Title>Test Item</Title><PictureDetails><PictureURL>https://example.test/item.jpg</PictureURL></PictureDetails><ListingDetails><StartTime>2026-01-02T00:00:00Z</StartTime></ListingDetails></Item></GetItemResponse>'
 			);

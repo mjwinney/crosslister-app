@@ -236,66 +236,200 @@ function buildOrderMetadata(order: any, financeTransactions: any[] | null): Meta
     return metadata;
 }
 
-const ORDER_SYNC_WINDOW_DAYS = 89; // GetOrders rejects ranges over 90 days
-const ORDER_SYNC_MAX_AGE_DAYS = 89; // GetOrders rejects CreateTimeFrom older than 90 days
+const ORDER_SYNC_WINDOW_DAYS = 89;
+const ORDER_SYNC_MAX_AGE_DAYS = 729; // Stay inside the two-year limit despite request latency and leap years.
 const ORDER_SYNC_PAGE_SIZE = 100;
 const FINANCES_BATCH_SIZE = 10;
 
+interface FulfillmentMoney extends Record<string, unknown> {
+    value?: unknown;
+}
+
+interface FulfillmentOrderLineItem extends Record<string, unknown> {
+    legacyItemId?: unknown;
+    title?: unknown;
+    lineItemCost?: FulfillmentMoney;
+}
+
+interface FulfillmentOrderPayment extends Record<string, unknown> {
+    paymentStatus?: unknown;
+    paymentDate?: unknown;
+}
+
+interface FulfillmentOrder extends Record<string, unknown> {
+    orderId: string;
+    creationDate?: unknown;
+    orderPaymentStatus?: unknown;
+    paymentSummary?: { payments?: FulfillmentOrderPayment[] };
+    pricingSummary?: { deliveryCost?: FulfillmentMoney };
+    lineItems: FulfillmentOrderLineItem[];
+}
+
+interface SoldOrderTransaction {
+    TransactionID?: unknown;
+    TransactionPrice?: unknown;
+    ActualShippingCost?: unknown;
+    CreatedDate?: unknown;
+    ReturnStatus?: unknown;
+    Item: { ItemID?: string; Title?: string };
+}
+
+interface SoldOrderView {
+    OrderID: string;
+    OrderStatus?: unknown;
+    PaidTime?: unknown;
+    CreatedTime?: unknown;
+    ReturnStatus?: unknown;
+    TransactionArray: { Transaction: SoldOrderTransaction[] };
+    PictureURL?: unknown;
+    StartTime?: unknown;
+    EndTime?: unknown;
+    shippingLabelCost?: number;
+    addFeeGeneral?: number;
+    finalValueFee?: unknown;
+    Metadata?: MetaDataModel;
+}
+
 type OrdersPageResult =
-    | { ok: true; orders: any[]; hasMore: boolean }
+    | { ok: true; orders: FulfillmentOrder[]; total: number; hasMore: boolean }
     | { ok: false; status: number; message: string };
 
-async function fetchOrdersPage(locals: App.Locals, fromDate: Date, toDate: Date, page: number): Promise<OrdersPageResult> {
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetOrders',
-    };
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null;
+}
 
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetOrdersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <CreateTimeFrom>${fromDate.toISOString()}</CreateTimeFrom>
-        <CreateTimeTo>${toDate.toISOString()}</CreateTimeTo>
-        <OrderRole>Seller</OrderRole>
-        <OrderStatus>Completed</OrderStatus>
-        <SortingOrder>Ascending</SortingOrder>
-        <Pagination>
-            <EntriesPerPage>${ORDER_SYNC_PAGE_SIZE}</EntriesPerPage>
-            <PageNumber>${page}</PageNumber>
-        </Pagination>
-    </GetOrdersRequest>`;
+function isFulfillmentOrderLineItem(value: unknown): value is FulfillmentOrderLineItem {
+    return isRecord(value) && (value.lineItemCost == null || isRecord(value.lineItemCost));
+}
 
+function isFulfillmentOrder(value: unknown): value is FulfillmentOrder {
+    if (!isRecord(value) || typeof value.orderId !== 'string' || value.orderId.length === 0 || !Array.isArray(value.lineItems) ||
+        !value.lineItems.every(isFulfillmentOrderLineItem)) {
+        return false;
+    }
+
+    const paymentSummary = value.paymentSummary;
+    if (paymentSummary != null) {
+        if (!isRecord(paymentSummary) || (paymentSummary.payments != null &&
+            (!Array.isArray(paymentSummary.payments) || !paymentSummary.payments.every(isRecord)))) {
+            return false;
+        }
+    }
+
+    const pricingSummary = value.pricingSummary;
+    return pricingSummary == null || (isRecord(pricingSummary) &&
+        (pricingSummary.deliveryCost == null || isRecord(pricingSummary.deliveryCost)));
+}
+
+function isFulfillmentOrdersPage(value: unknown): value is { orders?: FulfillmentOrder[]; total: number } {
+    return isRecord(value) && (value.orders === undefined ||
+        (Array.isArray(value.orders) && value.orders.every(isFulfillmentOrder))) &&
+        typeof value.total === 'number' && Number.isInteger(value.total) && value.total >= 0;
+}
+
+async function fetchFulfillmentOrdersPage(
+    locals: App.Locals,
+    fromDate: Date,
+    toDate: Date,
+    limit: number,
+    offset: number
+): Promise<OrdersPageResult> {
+    // An open upper bound avoids eBay rejecting a timestamp near its current time.
+    const upperBound = toDate.getTime() >= Date.now() - 60_000 ? '' : toDate.toISOString();
+    const params = new URLSearchParams({
+        filter: `creationdate:[${fromDate.toISOString()}..${upperBound}]`,
+        limit: String(limit),
+        offset: String(offset)
+    });
     try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, { method: 'POST', headers, body: xmlBody });
-        const text = await response.text();
-
+        console.log('Fulfillment getOrders request:', {
+            from: fromDate.toISOString(),
+            to: upperBound || '(open)',
+            limit,
+            offset
+        });
+        const response = await fetch(`${env.EBAY_API_ENDPOINT}sell/fulfillment/v1/order?${params.toString()}`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${locals.ebayAccessToken}`,
+                'Accept': 'application/json'
+            }
+        });
         if (!response.ok) {
-            return { ok: false, status: response.status, message: text };
+            const body = await response.text();
+            let errorIds: number[] = [];
+            try {
+                const details: unknown = JSON.parse(body);
+                if (isRecord(details) && Array.isArray(details.errors)) {
+                    errorIds = details.errors.flatMap((entry: unknown) =>
+                        isRecord(entry) && typeof entry.errorId === 'number' ? [entry.errorId] : []
+                    );
+                }
+            } catch {
+                console.warn('Fulfillment getOrders returned a non-JSON error response.');
+            }
+            console.error('Fulfillment getOrders failed:', { status: response.status, errorIds });
+            return { ok: false, status: response.status, message: `Fulfillment getOrders failed (HTTP ${response.status}${errorIds.length ? `, eBay error ${errorIds.join(', ')}` : ''})` };
         }
 
-        const parsed = new XMLParser().parse(text)?.GetOrdersResponse;
-        if (parsed?.Ack === 'Failure') {
-            return { ok: false, status: 502, message: JSON.stringify(parsed.Errors ?? 'GetOrders failed') };
+        let data: unknown;
+        try {
+            data = await response.json();
+        } catch (error) {
+            console.error('Fulfillment getOrders returned invalid JSON:', error);
+            return { ok: false, status: 502, message: 'Invalid Fulfillment API response' };
         }
 
+        if (!isFulfillmentOrdersPage(data)) {
+            console.error('Fulfillment getOrders response is missing orders or total');
+            return { ok: false, status: 502, message: 'Invalid Fulfillment API response' };
+        }
+
+        const { total } = data;
+        const orders = data.orders ?? [];
+        if (orders.length === 0 && offset < total) {
+            console.error('Fulfillment getOrders returned an empty page before the reported total');
+            return { ok: false, status: 502, message: 'Incomplete Fulfillment API response' };
+        }
+        console.log('Fulfillment getOrders response:', { status: response.status, count: orders.length, total });
         return {
             ok: true,
-            orders: asArray<any>(parsed?.OrderArray?.Order),
-            hasMore: String(parsed?.HasMoreOrders) === 'true'
+            orders,
+            total,
+            hasMore: offset + orders.length < total
         };
     } catch (error) {
-        console.error('fetchOrdersPage error:', error);
+        console.error('fetchFulfillmentOrdersPage error:', error);
         return { ok: false, status: 500, message: 'Failed to retrieve eBay orders' };
     }
 }
 
-// GetOrders often omits the item title, so it is looked up separately when missing.
+// Preserve the app's sold-order view fields while using Fulfillment API responses.
+function toSoldOrderView(order: FulfillmentOrder): SoldOrderView {
+    const paidTime = order.paymentSummary?.payments?.find((payment) => payment.paymentStatus === 'PAID')?.paymentDate;
+
+    return {
+        OrderID: order.orderId,
+        OrderStatus: order.orderPaymentStatus === 'PAID' ? 'Completed' : order.orderPaymentStatus,
+        PaidTime: paidTime,
+        CreatedTime: order.creationDate,
+        TransactionArray: {
+            Transaction: order.lineItems.map((line, index) => ({
+                TransactionPrice: line.lineItemCost?.value,
+                ActualShippingCost: index === 0 ? order.pricingSummary?.deliveryCost?.value : undefined,
+                CreatedDate: paidTime ?? order.creationDate,
+                Item: {
+                    ...(typeof line.legacyItemId === 'string' || typeof line.legacyItemId === 'number'
+                        ? { ItemID: String(line.legacyItemId) }
+                        : {}),
+                    ...(typeof line.title === 'string' && line.title.length > 0 ? { Title: line.title } : {})
+                }
+            }))
+        }
+    };
+}
+
+// Fulfillment orders can omit a listing title, so look it up when the order has no title.
 async function fetchItemTitle(locals: App.Locals, itemId: string): Promise<string | undefined> {
     console.log(`fetchItemTitle called for itemId:${itemId}`);
     const result = await getMyEbayItem(locals, itemId, ['Title']);
@@ -310,7 +444,7 @@ async function fetchItemTitle(locals: App.Locals, itemId: string): Promise<strin
 
 const FULFILLMENT_PAGE_SIZE = 200;
 
-// Fills blank titles for existing records; the Fulfillment API can return orders older than the GetOrders 90-day limit.
+// Fills blank titles for existing records using the Fulfillment API's longer order lookback.
 export async function backfillItemTitles(locals: App.Locals, userId: string, fromDate: Date, toDate: Date): Promise<number> {
     let offset = 0;
     let total = 0;
@@ -322,24 +456,14 @@ export async function backfillItemTitles(locals: App.Locals, userId: string, fro
 
     try {
         do {
-            const qsParams = new URLSearchParams({
-                filter: `creationdate:[${fromDate.toISOString()}..${fulfillmentEnd.toISOString()}]`,
-                limit: String(FULFILLMENT_PAGE_SIZE),
-                offset: String(offset)
-            });
-            const response = await fetch(`${env.EBAY_API_ENDPOINT}sell/fulfillment/v1/order?${qsParams.toString()}`, {
-                method: 'GET',
-                headers: { 'Authorization': `Bearer ${locals.ebayAccessToken}`, 'Accept': 'application/json' }
-            });
-
-            if (!response.ok) {
-                console.warn(`Fulfillment order lookup failed status:${response.status} body:${await response.text()}`);
+            const result = await fetchFulfillmentOrdersPage(locals, fromDate, fulfillmentEnd, FULFILLMENT_PAGE_SIZE, offset);
+            if (!result.ok) {
+                console.warn(`Fulfillment order lookup failed status:${result.status} body:${result.message}`);
                 break;
             }
 
-            const data = await response.json();
-            total = Number(data.total ?? 0);
-            const orders = asArray<any>(data.orders);
+            total = result.total;
+            const orders = result.orders;
             if (orders.length === 0) break;
 
             for (const order of orders) {
@@ -373,7 +497,7 @@ export async function syncEbayOrdersForRange(locals: App.Locals, fromDate: Date,
 
     const earliestAllowed = new Date(Date.now() - ORDER_SYNC_MAX_AGE_DAYS * 24 * 60 * 60 * 1000);
     if (fromDate < earliestAllowed) {
-        console.warn(`syncEbayOrdersForRange clamped fromDate ${fromDate.toISOString()} to ${earliestAllowed.toISOString()} (GetOrders 90-day limit)`);
+        console.warn(`syncEbayOrdersForRange clamped fromDate ${fromDate.toISOString()} to ${earliestAllowed.toISOString()} (Fulfillment API two-year limit)`);
     }
     let windowStart = fromDate < earliestAllowed ? earliestAllowed : fromDate;
 
@@ -383,12 +507,13 @@ export async function syncEbayOrdersForRange(locals: App.Locals, fromDate: Date,
         let page = 1;
         let hasMore = true;
         while (hasMore) {
-            const result = await fetchOrdersPage(locals, windowStart, windowEnd, page);
+            const result = await fetchFulfillmentOrdersPage(locals, windowStart, windowEnd, ORDER_SYNC_PAGE_SIZE, (page - 1) * ORDER_SYNC_PAGE_SIZE);
             if (!result.ok) return result;
+            if (result.orders.length === 0) break;
 
             // Finances calls are slow and rate limited, so run them in small parallel batches.
             for (let i = 0; i < result.orders.length; i += FINANCES_BATCH_SIZE) {
-                const batch = result.orders.slice(i, i + FINANCES_BATCH_SIZE);
+                const batch = result.orders.slice(i, i + FINANCES_BATCH_SIZE).map(toSoldOrderView);
                 const finances = await Promise.all(batch.map((order: any) => getTransactions(locals, order.OrderID)));
 
                 for (let j = 0; j < batch.length; j++) {
@@ -633,7 +758,7 @@ export async function getBrowseApiToken(userId: string): Promise<Result<{ access
             };
         }
 
-        console.log(`BROWSE API token retrieved: ${JSON.stringify(browseData)}`);
+        console.log('BROWSE API token retrieved');
 
         // Store token to database
         await updateEbayToken({
@@ -1431,254 +1556,207 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
         console.log(`[eBay order trace] Checking item ${traceItemId} on Sold page ${page}.`);
     }
 
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetOrders',
-    };
-
-    // console.log('getMyEbayOrders headers:', JSON.stringify(headers));
-
     const nowDate = new Date();
     const pastDate = new Date(nowDate.getTime() - (90 * 24 * 60 * 60 * 1000)); // 90 days ago
 
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetOrdersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <CreateTimeFrom>${pastDate.toISOString()}</CreateTimeFrom>
-        <CreateTimeTo>${nowDate.toISOString()}</CreateTimeTo>
-        <OrderRole>Seller</OrderRole>
-        <OrderStatus>Completed</OrderStatus>
-        <SortingOrder>Descending</SortingOrder>
-        <Pagination>
-            <EntriesPerPage>20</EntriesPerPage>
-            <PageNumber>${page}</PageNumber>
-        </Pagination>
-    </GetOrdersRequest>`;
-
-    // console.log('getMyEbayOrders xmlBody:', xmlBody);
-
     try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
+        const result = await fetchFulfillmentOrdersPage(locals, pastDate, nowDate, 20, (page - 1) * 20);
+        if (!result.ok) {
+            if (traceItemId) console.error(`[eBay order trace] Fulfillment getOrders failed with HTTP ${result.status}.`);
+            return { status: result.status, message: result.message };
+        }
+
+        const orders = result.orders.map(toSoldOrderView);
+        if (orders.length === 0) {
+            console.log('No orders found in the response.');
+            return { status: 200, data: {} };
+        }
+
+        const jsonData = {
+            GetOrdersResponse: {
+                OrderArray: { Order: orders },
+                PaginationResult: {
+                    TotalNumberOfEntries: result.total,
+                    TotalNumberOfPages: Math.ceil(result.total / 20)
+                }
+            }
+        };
+
+        // Parallelize the calls to getMyEbayItem for each order item as they are slow!
+        // Step 1: Create an array of Promises
+        const itemPromises = orders.map((item: any) => {
+            const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
+            if (!itemId) {
+                console.error('Invalid order item structure, missing ItemID:', JSON.stringify(item));
+                return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
+            }
+            return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails"]);
         });
 
-        const data = await response.text();
+        // Step 2: Await all promises in parallel
+        const itemResults = await Promise.all(itemPromises);
 
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbayOrders data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbayOrders response.status: ${JSON.stringify(response.status)}`);
+        // Step 3: Map results back to orders
+        orders.forEach((item: any, index: number) => {
+            const itemData = itemResults[index];
 
-            // Update: Store sold items in the database
-            // See if any sold items were returned
-            if (!jsonData.GetOrdersResponse?.OrderArray) {
-                console.log('No orders found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
+            if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
+                const ebayItem = itemData.data.GetItemResponse.Item;
+                item.PictureURL = ebayItem.PictureDetails?.PictureURL?.[0];
+                item.StartTime = ebayItem.ListingDetails?.StartTime;
+                item.EndTime = ebayItem.ListingDetails?.EndTime;
             }
+        });
 
-            const orders = asArray<any>(jsonData.GetOrdersResponse.OrderArray?.Order);
-            jsonData.GetOrdersResponse.OrderArray.Order = orders;
+        // Parallelize the calls to getTransactions for each order item as they are slow!
+        // This contains details about the transaction including fees
+        // Step 1: Create an array of Promises
+        const transactionPromises = orders.map((item: any) => {
+            const orderId = item.OrderID;
+            return getTransactions(locals, orderId);
+        });
 
-            // console.log('Orders found:', orders?.length);
+        // Step 2: Await all promises in parallel
+        const transactionResults = await Promise.all(transactionPromises);
 
-            // Parallelize the calls to getMyEbayItem for each order item as they are slow!
-            // Step 1: Create an array of Promises
-            const itemPromises = orders.map((item: any) => {
-                const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
-                if (!itemId) {
-                    console.error('Invalid order item structure, missing ItemID:', JSON.stringify(item));
-                    return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
-                }
-                return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails"]);
-            });
-
-            // Step 2: Await all promises in parallel
-            const itemResults = await Promise.all(itemPromises);
-
-            // Step 3: Map results back to orders
-            orders.forEach((item: any, index: number) => {
-                const itemData = itemResults[index];
-
-                if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
-                    const ebayItem = itemData.data.GetItemResponse.Item;
-                    item.PictureURL = ebayItem.PictureDetails?.PictureURL?.[0];
-                    item.StartTime = ebayItem.ListingDetails?.StartTime;
-                    item.EndTime = ebayItem.ListingDetails?.EndTime;
-                }
-            });
-
-            // Parallelize the calls to getTransactions for each order item as they are slow!
-            // This contains details about the transaction including fees
-            // Step 1: Create an array of Promises
-            const transactionPromises = orders.map((item: any) => {
-                const orderId = item.OrderID;
-                return getTransactions(locals, orderId);
-            });
-
-            // Step 2: Await all promises in parallel
-            const transactionResults = await Promise.all(transactionPromises);
-
-            if (traceItemId) {
-                const index = orders.findIndex((order: any) =>
-                    asArray<any>(order.TransactionArray?.Transaction)
-                        .some((transaction: any) => String(transaction.Item?.ItemID) === traceItemId)
-                );
-                if (index === -1) {
-                    console.log(`[eBay order trace] Item ${traceItemId} is not on Sold page ${page}.`);
-                } else {
-                    const order = orders[index];
-                    const itemResult = itemResults[index];
-                    const financeResult = transactionResults[index];
-                    const item = 'data' in itemResult ? itemResult.data?.GetItemResponse?.Item : undefined;
-                    const finance = 'data' in financeResult ? financeResult.data : undefined;
-                    console.log('[eBay order trace]', JSON.stringify({
-                        itemId: traceItemId,
-                        order: {
-                            orderId: order.OrderID,
-                            orderStatus: order.OrderStatus,
-                            returnStatus: order.ReturnStatus,
-                            transactions: asArray<any>(order.TransactionArray?.Transaction)
-                                .filter((transaction: any) => String(transaction.Item?.ItemID) === traceItemId)
-                                .map((transaction: any) => ({
-                                    itemId: transaction.Item?.ItemID,
-                                    transactionId: transaction.TransactionID,
-                                    transactionPrice: transaction.TransactionPrice,
-                                    actualShippingCost: transaction.ActualShippingCost,
-                                    finalValueFee: transaction.FinalValueFee,
-                                    returnStatus: transaction.ReturnStatus
-                                }))
-                        },
-                        item: {
-                            status: itemResult.status,
-                            itemId: item?.ItemID,
-                            returnStatus: item?.ReturnStatus,
-                            startTime: item?.ListingDetails?.StartTime,
-                            endTime: item?.ListingDetails?.EndTime
-                        },
-                        finance: {
-                            status: financeResult.status,
-                            total: finance?.total,
-                            limit: finance?.limit,
-                            offset: finance?.offset,
-                            hasNextPage: Boolean(finance?.next),
-                            transactions: Array.isArray(finance?.transactions)
-                                ? finance.transactions.map((transaction: any) => ({
-                                    transactionId: transaction.transactionId,
-                                    transactionType: transaction.transactionType,
-                                    transactionDate: transaction.transactionDate,
-                                    bookingEntry: transaction.bookingEntry,
-                                    amount: transaction.amount,
-                                    totalFeeAmount: transaction.totalFeeAmount,
-                                    feeType: transaction.feeType,
-                                    orderId: transaction.orderId
-                                }))
-                                : null
-                        }
-                    }));
-                }
+        if (traceItemId) {
+            const index = orders.findIndex((order: any) =>
+                asArray<any>(order.TransactionArray?.Transaction)
+                    .some((transaction: any) => String(transaction.Item?.ItemID) === traceItemId)
+            );
+            if (index === -1) {
+                console.log(`[eBay order trace] Item ${traceItemId} is not on Sold page ${page}.`);
+            } else {
+                const order = orders[index];
+                const itemResult = itemResults[index];
+                const financeResult = transactionResults[index];
+                const item = 'data' in itemResult ? itemResult.data?.GetItemResponse?.Item : undefined;
+                const finance = 'data' in financeResult ? financeResult.data : undefined;
+                console.log('[eBay order trace]', JSON.stringify({
+                    itemId: traceItemId,
+                    order: {
+                        orderId: order.OrderID,
+                        orderStatus: order.OrderStatus,
+                        returnStatus: order.ReturnStatus,
+                        transactions: asArray<any>(order.TransactionArray?.Transaction)
+                            .filter((transaction: any) => String(transaction.Item?.ItemID) === traceItemId)
+                            .map((transaction: any) => ({
+                                itemId: transaction.Item?.ItemID,
+                                transactionId: transaction.TransactionID,
+                                transactionPrice: transaction.TransactionPrice,
+                                actualShippingCost: transaction.ActualShippingCost,
+                                finalValueFee: transaction.FinalValueFee,
+                                returnStatus: transaction.ReturnStatus
+                            }))
+                    },
+                    item: {
+                        status: itemResult.status,
+                        itemId: item?.ItemID,
+                        returnStatus: item?.ReturnStatus,
+                        startTime: item?.ListingDetails?.StartTime,
+                        endTime: item?.ListingDetails?.EndTime
+                    },
+                    finance: {
+                        status: financeResult.status,
+                        total: finance?.total,
+                        limit: finance?.limit,
+                        offset: finance?.offset,
+                        hasNextPage: Boolean(finance?.next),
+                        transactions: Array.isArray(finance?.transactions)
+                            ? finance.transactions.map((transaction: any) => ({
+                                transactionId: transaction.transactionId,
+                                transactionType: transaction.transactionType,
+                                transactionDate: transaction.transactionDate,
+                                bookingEntry: transaction.bookingEntry,
+                                amount: transaction.amount,
+                                totalFeeAmount: transaction.totalFeeAmount,
+                                feeType: transaction.feeType,
+                                orderId: transaction.orderId
+                            }))
+                            : null
+                    }
+                }));
             }
-
-            // Step 3: Map results back to orders
-            orders.forEach((item: any, index: number) => {
-                const itemData = transactionResults[index];
-
-                if ('data' in itemData && itemData.status === 200 && itemData.data?.transactions) {
-
-                    // Find out how much to buy the shipping label for this order
-                    const shippingLabel = itemData.data?.transactions.filter((transaction: { transactionType: string; }) => {
-                        return transaction.transactionType === "SHIPPING_LABEL";
-                    });
-
-                    item.shippingLabelCost = shippingLabel.reduce((sum: number, transaction: any) =>
-                        sum + (transaction.bookingEntry === 'CREDIT' ? -1 : 1) * Math.abs(toNumber(transaction.amount?.value)), 0);
-
-                    // Find put the add free price
-                    const nonSaleCharge = itemData.data?.transactions.filter((transaction: any) => {
-                        return transaction.transactionType === "NON_SALE_CHARGE" && transaction.feeType === "AD_FEE";
-                    });
-
-                    item.addFeeGeneral = nonSaleCharge.reduce((sum: number, transaction: any) =>
-                        sum + (transaction.bookingEntry === 'CREDIT' ? -1 : 1) * Math.abs(toNumber(transaction.amount?.value)), 0);
-
-                    // Find the final value fee
-                    const finalValueFee = itemData.data?.transactions.filter((transaction: any) => {
-                        return transaction.transactionType === "SALE";
-                    });
-
-                    item.finalValueFee = 0;
-                    if (finalValueFee.length > 0) {
-                        item.finalValueFee = finalValueFee[0].totalFeeAmount?.value ?? 0;
-                    }
-                }
-            });
-
-            const userId = locals?.session?.userId || '';
-
-            // Gather the metadata for the item and combine it into the returned JSON
-            for (const [index, item] of orders.entries()) {
-                const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
-                if (!itemId) continue;
-                const finance = transactionResults[index];
-                const orderTransactions = asArray<any>(item.TransactionArray?.Transaction);
-                let ledger: TransactionLedger | undefined;
-                if (orderTransactions.length !== 1) {
-                    console.warn(`Skipping eBay Finance ledger for item ${itemId}: order contains multiple line items.`);
-                } else if ('data' in finance && finance.status === 200 && Array.isArray(finance.data?.transactions)) {
-                    ledger = buildTransactionLedger(finance.data.transactions, String(item.OrderID));
-                    if (!ledger) console.warn(`No usable eBay Finance ledger for item ${itemId}.`);
-                } else {
-                    console.error(`Failed to retrieve eBay Finance transactions for item ${itemId}: HTTP ${finance.status}`);
-                }
-
-                if (ledger) {
-                    const status = await updateEbayMetadata(userId, itemId, { transactionLedger: ledger }, true);
-                    if (status !== StatusCodes.OK) {
-                        throw new Error(`Failed to save eBay Finance ledger for item ${itemId}`);
-                    }
-                }
-                const metadata = await getEbayMetadata(userId, itemId);
-
-                if (!metadata.ok) {
-                    if (metadata.code !== StatusCodes.NotFound) {
-                        throw new Error(`Failed to read eBay metadata for item ${itemId}`);
-                    }
-                    item.Metadata = {};
-                }
-                else {
-                    item.Metadata = metadata.data;
-                    if (!ledger) delete item.Metadata.transactionLedger;
-                }
-            };
-
-            // console.log(`getMyEbayOrders data: ${JSON.stringify(jsonData)}`);
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            if (traceItemId) console.error(`[eBay order trace] GetOrders failed with HTTP ${response.status}.`);
-            // console.log(`getMyEbayOrders data: ${JSON.stringify(data)}`);
-            // console.log(`getMyEbayOrders response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
         }
+
+        // Step 3: Map results back to orders
+        orders.forEach((item: any, index: number) => {
+            const itemData = transactionResults[index];
+
+            if ('data' in itemData && itemData.status === 200 && itemData.data?.transactions) {
+
+                // Find out how much to buy the shipping label for this order
+                const shippingLabel = itemData.data?.transactions.filter((transaction: { transactionType: string; }) => {
+                    return transaction.transactionType === "SHIPPING_LABEL";
+                });
+
+                item.shippingLabelCost = shippingLabel.reduce((sum: number, transaction: any) =>
+                    sum + (transaction.bookingEntry === 'CREDIT' ? -1 : 1) * Math.abs(toNumber(transaction.amount?.value)), 0);
+
+                // Find put the add free price
+                const nonSaleCharge = itemData.data?.transactions.filter((transaction: any) => {
+                    return transaction.transactionType === "NON_SALE_CHARGE" && transaction.feeType === "AD_FEE";
+                });
+
+                item.addFeeGeneral = nonSaleCharge.reduce((sum: number, transaction: any) =>
+                    sum + (transaction.bookingEntry === 'CREDIT' ? -1 : 1) * Math.abs(toNumber(transaction.amount?.value)), 0);
+
+                // Find the final value fee
+                const finalValueFee = itemData.data?.transactions.filter((transaction: any) => {
+                    return transaction.transactionType === "SALE";
+                });
+
+                item.finalValueFee = 0;
+                if (finalValueFee.length > 0) {
+                    item.finalValueFee = finalValueFee[0].totalFeeAmount?.value ?? 0;
+                }
+            }
+        });
+
+        const userId = locals?.session?.userId || '';
+
+        // Gather the metadata for the item and combine it into the returned JSON
+        for (const [index, item] of orders.entries()) {
+            const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
+            if (!itemId) continue;
+            const finance = transactionResults[index];
+            const orderTransactions = asArray<any>(item.TransactionArray?.Transaction);
+            let ledger: TransactionLedger | undefined;
+            if (orderTransactions.length !== 1) {
+                console.warn(`Skipping eBay Finance ledger for item ${itemId}: order contains multiple line items.`);
+            } else if ('data' in finance && finance.status === 200 && Array.isArray(finance.data?.transactions)) {
+                ledger = buildTransactionLedger(finance.data.transactions, String(item.OrderID));
+                if (!ledger) console.warn(`No usable eBay Finance ledger for item ${itemId}.`);
+            } else {
+                console.error(`Failed to retrieve eBay Finance transactions for item ${itemId}: HTTP ${finance.status}`);
+            }
+
+            if (ledger) {
+                const status = await updateEbayMetadata(userId, itemId, { transactionLedger: ledger }, true);
+                if (status !== StatusCodes.OK) {
+                    throw new Error(`Failed to save eBay Finance ledger for item ${itemId}`);
+                }
+            }
+            const metadata = await getEbayMetadata(userId, itemId);
+
+            if (!metadata.ok) {
+                if (metadata.code !== StatusCodes.NotFound) {
+                    throw new Error(`Failed to read eBay metadata for item ${itemId}`);
+                }
+                item.Metadata = {};
+            }
+            else {
+                item.Metadata = metadata.data;
+                if (!ledger) delete item.Metadata.transactionLedger;
+            }
+        };
+
+        // console.log(`getMyEbayOrders data: ${JSON.stringify(jsonData)}`);
+
+        return {
+            status: 200,
+            data: jsonData
+        };
     } catch (error) {
         console.error('Error getMyEbayOrders:', error);
         return {
@@ -1691,205 +1769,160 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
 export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fromDate: Date): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
     // console.log(`getMyEbayOrdersDates called, using access token: ${locals.ebayAccessToken}`);
 
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetOrders',
-    };
-
-    // #TODO Need to limit the number of orders returned by only retrieving enough
-    // sales that have not already been retrieved 
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetOrdersRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <CreateTimeFrom>${fromDate.toISOString()}</CreateTimeFrom>
-        <CreateTimeTo>${toDate.toISOString()}</CreateTimeTo>
-        <OrderRole>Seller</OrderRole>
-        <OrderStatus>Completed</OrderStatus>
-        <SortingOrder>Descending</SortingOrder>
-        <IncludeFinalValueFee>true</IncludeFinalValueFee>
-    </GetOrdersRequest>`;
-
-    // console.log('getMyEbayOrdersDates xmlBody:', xmlBody);
+    const earliestAllowed = new Date(Date.now() - ORDER_SYNC_MAX_AGE_DAYS * 24 * 60 * 60 * 1000);
+    const effectiveFromDate = fromDate < earliestAllowed ? earliestAllowed : fromDate;
+    if (fromDate < earliestAllowed) {
+        console.warn(`getMyEbayOrdersDates clamped fromDate ${fromDate.toISOString()} to ${earliestAllowed.toISOString()} (Fulfillment API two-year limit)`);
+    }
 
     try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
+        const rawOrders: FulfillmentOrder[] = [];
+        let offset = 0;
+        let hasMore = true;
+        while (hasMore) {
+            const page = await fetchFulfillmentOrdersPage(locals, effectiveFromDate, toDate, 200, offset);
+            if (!page.ok) return { status: page.status, message: page.message };
+            rawOrders.push(...page.orders);
+            offset += page.orders.length;
+            hasMore = page.hasMore;
+        }
+
+        const orders = rawOrders.map(toSoldOrderView);
+        if (orders.length === 0) {
+            console.log('No orders found in the response.');
+            return { status: 200, data: {} };
+        }
+
+        const jsonData = {
+            GetOrdersResponse: {
+                OrderArray: { Order: orders }
+            }
+        };
+
+        // Parallelize the calls to getMyEbayItem for each order item as they are slow!
+        // Step 1: Create an array of Promises
+        const itemPromises = orders.map((item: any) => {
+            const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
+            if (!itemId) {
+                console.error('Invalid order item structure, missing TransactionArray.Transaction.Item.ItemID:', JSON.stringify(item));
+                return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
+            }
+            // console.log(`getMyEbayOrdersDates itemId: ${itemId}`);
+            return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails", "Title"]);
         });
 
-        const data = await response.text();
+        // Step 2: Await all promises in parallel
+        const itemResults = await Promise.all(itemPromises);
 
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbayOrdersDates data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbayOrdersDates response.status: ${JSON.stringify(response.status)}`);
+        const userId = locals?.session?.userId || '';
 
-            // Update: Store sold items in the database
-            // See if any sold items were returned
-            if (!jsonData.GetOrdersResponse?.OrderArray) {
-                console.log('No orders found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
+        // Step 3: Map results back to orders
+        await Promise.all(orders.map(async (item: any, index: number) => {
+            const itemData = itemResults[index];
+
+            if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
+                const ebayItem = itemData.data.GetItemResponse.Item;
+                const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
+                if (!itemId) return;
+
+                const txns = item.TransactionArray.Transaction;
+                const txnArr = Array.isArray(txns) ? txns : [txns];
+                const txn = txnArr[0];
+                const pictures = ebayItem.PictureDetails?.PictureURL;
+                const picture = Array.isArray(pictures) ? pictures[0] : pictures;
+
+                const metaData: MetaDataModel = {
+                    ...(ebayItem.Title ? { title: String(ebayItem.Title) } : {}),
+                    ...(picture ? { pictureURL: String(picture) } : {}),
+                    soldTime: getOrderSoldTime(item, txn) ?? ebayItem.ListingDetails?.EndTime,
+                    listedTime: ebayItem.ListingDetails?.StartTime,
+                    soldPrice: txn?.TransactionPrice
                 };
+
+                // Upsert into the metadata table
+                const result = await updateEbayMetadata(userId, itemId, metaData, true);
+                if (result !== StatusCodes.OK) throw new Error(`Failed to save eBay order item ${itemId}`);
             }
+        }));
 
-            // XMLParser returns a single object (not an array) when there is only one order
-            const rawOrders = jsonData.GetOrdersResponse.OrderArray.Order;
-            const orders: any[] = Array.isArray(rawOrders) ? rawOrders : rawOrders ? [rawOrders] : [];
+        // Parallelize the calls to getTransactions for each order item as they are slow!
+        // This contains details about the transaction including fees
+        // Step 1: Create an array of Promises
+        const transactionPromises = orders.map((item: any) => {
+            const orderId = item.OrderID;
+            return getTransactions(locals, orderId);
+        });
 
-            // Normalize Transaction to always be an array, then find the first ItemID
-            const getItemId = (transaction: any): string | null => {
-                const txns = Array.isArray(transaction) ? transaction : [transaction];
-                for (const tx of txns) {
-                    if (tx?.Item?.ItemID) return String(tx.Item.ItemID);
+        // Step 2: Await all promises in parallel
+        const transactionResults = await Promise.all(transactionPromises);
+
+        // Step 3: Map results back to orders
+        await Promise.all(orders.map(async (item: any, index: number) => {
+            const itemData = transactionResults[index];
+
+            if ('data' in itemData && itemData.status === 200 && itemData.data?.transactions) {
+
+                // Find out how much to buy the shipping label for this order
+                const shippingLabel = itemData.data?.transactions.filter((transaction: { transactionType: string; }) => {
+                    return transaction.transactionType === "SHIPPING_LABEL";
+                });
+
+                let sellerShippingLabelCost: number = 0;
+                if (shippingLabel.length > 0) {
+                    sellerShippingLabelCost = shippingLabel[0].amount.value;
                 }
-                return null;
-            };
 
-            // Parallelize the calls to getMyEbayItem for each order item as they are slow!
-            // Step 1: Create an array of Promises
-            const itemPromises = orders.map((item: any) => {
-                const itemId = item.TransactionArray ? getItemId(item.TransactionArray.Transaction) : null;
-                if (!itemId) {
-                    console.error('Invalid order item structure, missing TransactionArray.Transaction.Item.ItemID:', JSON.stringify(item));
-                    return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
-                }
-                // console.log(`getMyEbayOrdersDates itemId: ${itemId}`);
-                return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails", "Title"]);
-            });
-
-            // Step 2: Await all promises in parallel
-            const itemResults = await Promise.all(itemPromises);
-
-            const userId = locals?.session?.userId || '';
-
-            // Step 3: Map results back to orders
-            await Promise.all(orders.map(async (item: any, index: number) => {
-                const itemData = itemResults[index];
-
-                if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
-                    const ebayItem = itemData.data.GetItemResponse.Item;
-                    const itemId = item.TransactionArray ? getItemId(item.TransactionArray.Transaction) : null;
-                    if (!itemId) return;
-
-                    const txns = item.TransactionArray.Transaction;
+                // Calculate the final shipping cost
+                let buyerShippingCost = 0;
+                if (item.IsMultiLegShipping) {
+                    buyerShippingCost = parseFloat(item.MultiLegShippingDetails.SellerShipmentToLogisticsProvider.ShippingServiceDetails.TotalShippingCost || '0');
+                } else {
+                    const txns = item.TransactionArray?.Transaction;
                     const txnArr = Array.isArray(txns) ? txns : [txns];
-                    const txn = txnArr[0];
-                    const pictures = ebayItem.PictureDetails?.PictureURL;
-                    const picture = Array.isArray(pictures) ? pictures[0] : pictures;
-
-                    const metaData: MetaDataModel = {
-                        ...(ebayItem.Title ? { title: String(ebayItem.Title) } : {}),
-                        ...(picture ? { pictureURL: String(picture) } : {}),
-                        soldTime: getOrderSoldTime(item, txn) ?? ebayItem.ListingDetails?.EndTime,
-                        listedTime: ebayItem.ListingDetails?.StartTime,
-                        soldPrice: txn?.TransactionPrice
-                    };
-
-                    // Upsert into the metadata table
-                    const result = await updateEbayMetadata(userId, itemId, metaData, true);
-                    if (result !== StatusCodes.OK) throw new Error(`Failed to save eBay order item ${itemId}`);
+                    buyerShippingCost = parseFloat(txnArr[0]?.ActualShippingCost || '0');
                 }
-            }));
 
-            // Parallelize the calls to getTransactions for each order item as they are slow!
-            // This contains details about the transaction including fees
-            // Step 1: Create an array of Promises
-            const transactionPromises = orders.map((item: any) => {
-                const orderId = item.OrderID;
-                return getTransactions(locals, orderId);
-            });
+                // Find put the add free price
+                const nonSaleCharge = itemData.data?.transactions.filter((transaction: any) => {
+                    return transaction.transactionType === "NON_SALE_CHARGE" && transaction.feeType === "AD_FEE";
+                });
 
-            // Step 2: Await all promises in parallel
-            const transactionResults = await Promise.all(transactionPromises);
-
-            // Step 3: Map results back to orders
-            await Promise.all(orders.map(async (item: any, index: number) => {
-                const itemData = transactionResults[index];
-
-                if ('data' in itemData && itemData.status === 200 && itemData.data?.transactions) {
-
-                    // Find out how much to buy the shipping label for this order
-                    const shippingLabel = itemData.data?.transactions.filter((transaction: { transactionType: string; }) => {
-                        return transaction.transactionType === "SHIPPING_LABEL";
-                    });
-
-                    let sellerShippingLabelCost: number = 0;
-                    if (shippingLabel.length > 0) {
-                        sellerShippingLabelCost = shippingLabel[0].amount.value;
-                    }
-
-                    // Calculate the final shipping cost
-                    let buyerShippingCost = 0;
-                    if (item.IsMultiLegShipping) {
-                        buyerShippingCost = parseFloat(item.MultiLegShippingDetails.SellerShipmentToLogisticsProvider.ShippingServiceDetails.TotalShippingCost || '0');
-                    } else {
-                        const txns = item.TransactionArray?.Transaction;
-                        const txnArr = Array.isArray(txns) ? txns : [txns];
-                        buyerShippingCost = parseFloat(txnArr[0]?.ActualShippingCost || '0');
-                    }
-
-                    // Find put the add free price
-                    const nonSaleCharge = itemData.data?.transactions.filter((transaction: any) => {
-                        return transaction.transactionType === "NON_SALE_CHARGE" && transaction.feeType === "AD_FEE";
-                    });
-
-                    let addFeeGeneral: number = 0;
-                    if (nonSaleCharge.length > 0) {
-                        addFeeGeneral = nonSaleCharge[0].amount.value;
-                    }
-
-                    const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
-                    if (!itemId) return;
-
-                    // Build transaction ledger from finance data
-                    const transactionLedger = asArray<any>(item.TransactionArray?.Transaction).length === 1
-                        ? buildTransactionLedger(itemData.data?.transactions, item.OrderID)
-                        : undefined;
-
-                    const metaData: MetaDataModel = {
-                        shippingLabelCost: sellerShippingLabelCost,
-                        addFeeGeneral: addFeeGeneral,
-                        finalShippingCost: parseFloat((buyerShippingCost - sellerShippingLabelCost).toFixed(2)),
-                        ...(transactionLedger && { transactionLedger })
-                    };
-
-                    // SALE totalFeeAmount includes payment processing fees
-                    const saleTransaction = itemData.data.transactions.find((t: any) => t.transactionType === 'SALE');
-                    if (saleTransaction?.totalFeeAmount) {
-                        metaData.feePrice = toNumber(saleTransaction.totalFeeAmount.value);
-                    }
-
-                    // Upsert into the metadata table
-                    const result = await updateEbayMetadata(userId, itemId, metaData, true);
-                    if (result !== StatusCodes.OK) throw new Error(`Failed to save eBay order finances for item ${itemId}`);
+                let addFeeGeneral: number = 0;
+                if (nonSaleCharge.length > 0) {
+                    addFeeGeneral = nonSaleCharge[0].amount.value;
                 }
-            }));
 
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`getMyEbayOrdersDates data: ${JSON.stringify(data)}`);
-            console.log(`getMyEbayOrdersDates response.status: ${JSON.stringify(response.status)}`);
+                const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
+                if (!itemId) return;
 
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
+                // Build transaction ledger from finance data
+                const transactionLedger = asArray<any>(item.TransactionArray?.Transaction).length === 1
+                    ? buildTransactionLedger(itemData.data?.transactions, item.OrderID)
+                    : undefined;
+
+                const metaData: MetaDataModel = {
+                    shippingLabelCost: sellerShippingLabelCost,
+                    addFeeGeneral: addFeeGeneral,
+                    finalShippingCost: parseFloat((buyerShippingCost - sellerShippingLabelCost).toFixed(2)),
+                    ...(transactionLedger && { transactionLedger })
+                };
+
+                // SALE totalFeeAmount includes payment processing fees
+                const saleTransaction = itemData.data.transactions.find((t: any) => t.transactionType === 'SALE');
+                if (saleTransaction?.totalFeeAmount) {
+                    metaData.feePrice = toNumber(saleTransaction.totalFeeAmount.value);
+                }
+
+                // Upsert into the metadata table
+                const result = await updateEbayMetadata(userId, itemId, metaData, true);
+                if (result !== StatusCodes.OK) throw new Error(`Failed to save eBay order finances for item ${itemId}`);
+            }
+        }));
+
+        return {
+            status: 200,
+            data: jsonData
+        };
     } catch (error) {
         console.error('Error getMyEbayOrdersDates:', error);
         return {

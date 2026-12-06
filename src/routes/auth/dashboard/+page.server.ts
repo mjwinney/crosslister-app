@@ -20,7 +20,6 @@ export const load: PageServerLoad = async ({ depends, request, locals }) => {
         if (ebayUsernameResult.status === 'success') {
             console.log('Setting ebaySellerUsername in locals:', ebayUsernameResult.data);
             locals.ebaySellerUsername = ebayUsernameResult.data;
-            console.log('locals after setting ebaySellerUsername:', locals);
             // Save to database as well for future reference
             await updateEbayToken({
                 userId,
@@ -35,17 +34,18 @@ export const load: PageServerLoad = async ({ depends, request, locals }) => {
 
     const toDate = new Date();
     const lastRetrieved = soldResult.ok ? soldResult.data.lastRetrievedDate : undefined;
-    // GetOrders rejects CreateTimeFrom older than 90 days
-    const earliestAllowed = new Date(toDate.getTime() - (89 * 24 * 60 * 60 * 1000));
+    // Keep a margin inside the Fulfillment API's two-year lookback.
+    const earliestAllowed = new Date(toDate.getTime() - (729 * 24 * 60 * 60 * 1000));
     const fromDate = lastRetrieved && lastRetrieved > earliestAllowed ? lastRetrieved : earliestAllowed;
 
     const ordersResponse = await getMyEbayOrdersDates(locals, toDate, fromDate);
 
     if (ordersResponse.status !== 200 || !('data' in ordersResponse)) {
+        console.error('Dashboard eBay order sync failed:', { status: ordersResponse.status });
         error(500, 'Failed to retrieve eBay inventory items');
     }
 
-    // Fill blank titles for older sales (GetOrders only reaches back 90 days)
+    // Fill blank titles for older sales when the order response omits a listing title.
     await backfillItemTitles(locals, userId, new Date(toDate.getTime() - (365 * 24 * 60 * 60 * 1000)), toDate);
 
     const timeZone = resolveTimezone(locals.user?.timezone);
