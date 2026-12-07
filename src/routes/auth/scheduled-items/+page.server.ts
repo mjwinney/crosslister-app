@@ -1,5 +1,5 @@
 import { StatusCodes, updateEbayMetadata, type MetaDataModel } from '$lib/server/DatabaseUtils';
-import { getMyEbaySellingActive, getMyEbaySellingScheduled } from '$lib/server/ebayUtils';
+import { getMyEbaySellingScheduled } from '$lib/server/ebayUtils';
 import { readMetadataRequest } from '$lib/server/metadataRequest';
 import { fail } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';

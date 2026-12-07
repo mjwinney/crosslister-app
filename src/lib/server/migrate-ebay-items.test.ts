@@ -323,10 +323,45 @@ describe('eBay item migration', () => {
 });
 
 describe('embedded eBay data', () => {
+	it('preserves relist dates when listing search needs the Trading start-time fallback', async () => {
+		const originalListedAt = new Date('2024-01-01T00:00:00Z');
+		const currentListedAt = new Date('2025-01-01T00:00:00Z');
+		const relistAt = new Date('2027-01-01T00:00:00Z');
+		await client.db().collection('ebayitemmetadatas').insertOne({
+			userId, itemId: '12345', originalListedAt, currentListedAt, relistAt
+		});
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(Response.json({ data: { sellerListingSearch: { activeListings: {
+				__typename: 'SellerListings',
+				listings: [{ listingId: '12345', listing: {
+					listingId: '12345', sellerProduct: { title: 'Listing' },
+					listingTerms: { listingFormat: 'FIXED_PRICE', lifecycleTerms: { startAt: null } },
+					items: [{ itemTerms: { availability: { quantitySold: 0 }, pricingTerms: { fixedPrice: { original: { value: '12.50' } } } } }]
+				} }],
+				pagination: { totalElements: 1, totalPages: 1, nextCursor: null }
+			} } } }))
+			.mockResolvedValueOnce(new Response('<GetItemResponse><Ack>Success</Ack><Item><ListingDetails><StartTime>2026-01-02T00:00:00Z</StartTime></ListingDetails></Item></GetItemResponse>'));
+		vi.stubGlobal('fetch', fetchMock);
+		expect((await getMyEbaySellingActive({ ebayAccessToken: 'test-token', session: { userId } } as App.Locals)).status).toBe(200);
+		expect(await client.db().collection('ebayitemmetadatas').findOne({ userId, itemId: '12345' })).toMatchObject({
+			originalListedAt, currentListedAt, relistAt, listing: { listedTime }
+		});
+		expect(new Headers(fetchMock.mock.calls[1][1].headers).get('X-EBAY-API-CALL-NAME')).toBe('GetItem');
+	});
+
 	it('stores active listings from eBay using a string item ID and gallery image', async () => {
-		vi.stubGlobal('fetch', vi.fn(async () => new Response(
-			'<GetMyeBaySellingResponse><Ack>Success</Ack><ActiveList><ItemArray><Item><ItemID>12345</ItemID><Title>Listing</Title><GalleryURL>https://example.test/image.jpg</GalleryURL><ListingDetails><StartTime>2026-01-02T00:00:00Z</StartTime></ListingDetails></Item></ItemArray></ActiveList></GetMyeBaySellingResponse>'
-		)));
+		vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+			data: { sellerListingSearch: { activeListings: {
+				__typename: 'SellerListings',
+				listings: [{ listingId: '12345', listing: {
+					listingId: '12345',
+					sellerProduct: { title: 'Listing', images: [{ ebayImageUrl: 'https://example.test/image.jpg' }] },
+					listingTerms: { listingFormat: 'FIXED_PRICE', lifecycleTerms: { startAt: '2026-01-02T00:00:00Z' } },
+					items: [{ itemTerms: { availability: { quantitySold: 0 }, pricingTerms: { fixedPrice: { original: { value: '12.50' } } } } }]
+				} }],
+				pagination: { totalElements: 1, totalPages: 1, nextCursor: null }
+			} } }
+		})));
 		const locals = { ebayAccessToken: 'test-token', session: { userId } } as App.Locals;
 		expect((await getMyEbaySellingActive(locals)).status).toBe(200);
 		expect(await client.db().collection('ebayitemmetadatas').findOne({ userId, itemId: '12345' })).toMatchObject({

@@ -157,6 +157,20 @@ describe('relist eBay failure details', () => {
 		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'EndItem']);
 	});
 
+	it('requires review when the EndItem request loses its response', async () => {
+		const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
+		vi.mocked(fetch)
+			.mockImplementationOnce(defaultFetch)
+			.mockRejectedValueOnce(new Error('connection reset'));
+
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
+			status: 400,
+			message: expect.stringContaining('Whether listing item-1 was ended could not be confirmed'),
+			requiresManualReview: true
+		});
+		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
 	it('accepts an EndItem warning before creating the replacement', async () => {
 		responses.EndItem = { body: '<EndItemResponse><Ack>Warning</Ack></EndItemResponse>' };
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });

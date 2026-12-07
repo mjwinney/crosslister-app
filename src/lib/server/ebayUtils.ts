@@ -4,6 +4,7 @@ import { type MetaDataModel, getEbayMetadata, StatusCodes, replaceEbayItemId, up
 import { XMLParser } from "fast-xml-parser";
 import { da } from "date-fns/locale";
 import { MAX_DISCOUNT_PERCENT, nextDiscountPrice, validateRelistDiscount } from "$lib/relistDiscount";
+import { fetchListingSearchPage, type ListingCursor, type ListingSearchItem, type ListingSearchPage } from './ebayListingSearch';
 
 interface Success<T> {
     status: 'success';
@@ -564,7 +565,7 @@ export async function buildEbayAuthURL(state?: string): Promise<Result<string>> 
         client_id: EBAY_CLIENT_ID ?? '',
         redirect_uri: EBAY_RU_NAME ?? '',
         response_type: 'code',
-        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment https://api.ebay.com/oauth/api_scope/commerce.identity.readonly',
+        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment https://api.ebay.com/oauth/api_scope/commerce.identity.readonly https://api.ebay.com/oauth/api_scope/sell.listing.read',
         prompt: 'login' // forces user to login each time for testing purposes
     });
     console.log('eBay OAuth requested scopes:', qsParams.get('scope'));
@@ -920,142 +921,157 @@ export async function getTransactions(locals: App.Locals, orderId: string): Prom
 //     };
 // }
 
-export async function getMyEbaySellingActive(locals: App.Locals, page: number = 1, entriesPerPage: number = 20): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    console.log(`getMyEbaySellingActive called for page: ${page}`);
+type ListingResponse = { status: number; data: any } | { status: number; message: string };
+type ListingPageResult = { ok: true; page: ListingSearchPage } | { ok: false; status: number; message: string };
 
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetMyeBaySelling',
-    };
+function nextListingCursor(page: ListingSearchPage, index: number): ListingCursor | null {
+    if (!page.nextCursor) return null;
+    const cursorIndex = Number(page.nextCursor);
+    if (!Number.isInteger(cursorIndex) || cursorIndex !== index + 1) return null;
+    return { value: page.nextCursor, index: cursorIndex, total: page.total, totalPages: page.totalPages };
+}
 
-    console.log('getMyEbaySellingActive headers:', JSON.stringify(headers));
-
-    // Now build the XML body for the request
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <ActiveList>
-            <Sort>StartTimeDescending</Sort>
-            <Pagination>
-                <EntriesPerPage>${entriesPerPage}</EntriesPerPage>
-                <PageNumber>${page}</PageNumber>
-            </Pagination>
-        </ActiveList>
-    </GetMyeBaySellingRequest>`;
-
-    // console.log('getMyEbaySellingActive xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbaySellingActive data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbaySellingActive response.status: ${JSON.stringify(response.status)}`);
-
-            // The Trading API returns HTTP 200 even on failure (e.g. expired token)
-            const ack = jsonData.GetMyeBaySellingResponse?.Ack;
-            if (ack !== 'Success' && ack !== 'Warning') {
-                console.error('getMyEbaySellingActive eBay error:', JSON.stringify(jsonData.GetMyeBaySellingResponse?.Errors));
-                return {
-                    status: 401,
-                    message: JSON.stringify(jsonData.GetMyeBaySellingResponse?.Errors)
-                };
-            }
-
-            // See if any active items were returned
-            if (!jsonData.GetMyeBaySellingResponse?.ActiveList?.ItemArray?.Item) {
-                console.log('No active items found in the response.');
-                return {
-                    status: response.status,
-                    data: jsonData
-                };
-            }
-
-            const userId = locals?.session?.userId || '';
-
-            // A single listing is parsed as an object rather than an array
-            const activeItems = jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item;
-            if (!Array.isArray(activeItems)) {
-                jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item = [activeItems];
-            }
-
-            // Limit parallel metadata writes while avoiding a serial database round trip per item.
-            const processItem = async (item: any): Promise<boolean> => {
-                if (!item.ItemID) {
-                    console.error('Active eBay item is missing ItemID');
-                    return false;
-                }
-                const itemId = String(item.ItemID);
-                const startDate = new Date(item.ListingDetails.StartTime);
-
-                const picture = item.PictureDetails?.PictureURL ?? item.PictureURL ?? item.GalleryURL;
-                const status = await updateActiveEbayItem(userId, itemId, {
-                    listedTime: startDate,
-                    ...(item.Title ? { title: String(item.Title) } : {}),
-                    ...(picture ? { pictureURL: String(Array.isArray(picture) ? picture[0] : picture) } : {})
-                }, true);
-                if (status !== StatusCodes.OK) {
-                    console.error(`Failed to insert active eBay item for itemId:${itemId}`);
-                    return false;
-                }
-
-                // Gather the metadata for the item and combine it into the returned JSON
-                const metadata = await getEbayMetadata(userId, itemId);
-
-                if (!metadata.ok) {
-                    if (metadata.code !== StatusCodes.NotFound) {
-                        console.error(`Failed to retrieve eBay metadata for itemId:${itemId}`, metadata.code);
-                        return false;
-                    }
-                    // Create empty metadata object
-                    item.Metadata = {};
-                }
-                else {
-                    // Must have gotten metadata back so combine the data into the item
-                    item.Metadata = metadata.data;
-                }
-                return true;
-            };
-            const activePage = jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item;
-            for (let index = 0; index < activePage.length; index += 10) {
-                const results = await Promise.all(activePage.slice(index, index + 10).map(processItem));
-                if (results.some((result) => !result)) return { status: 500, data: {} };
-            }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`getMyEbaySellingActive data: ${JSON.stringify(data)}`);
-            console.log(`getMyEbaySellingActive response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
+async function listingPage(
+    locals: App.Locals,
+    bucket: 'activeListings' | 'scheduledListings',
+    page: number,
+    pageSize: number,
+    knownCursor?: ListingCursor
+): Promise<ListingPageResult> {
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 200 ||
+        (knownCursor && knownCursor.index !== page - 1)) {
+        return { ok: false, status: 400, message: 'Invalid listing page or cursor' };
+    }
+    let cursor = knownCursor;
+    let index = cursor?.index ?? 0;
+    while (true) {
+        const result = await fetchListingSearchPage(locals, bucket, pageSize, cursor);
+        if (!result.ok) return result;
+        if (index === page - 1) return result;
+        if (!result.page.nextCursor && index + 1 >= result.page.totalPages) {
+            return { ok: true, page: { ...result.page, items: [] } };
         }
-    } catch (error) {
-        console.error('Error getMyEbaySellingActive:', error);
-        return {
-            status: 500,
-            data: {}
-        };
+        cursor = nextListingCursor(result.page, index) ?? undefined;
+        if (!cursor) return { ok: false, status: 502, message: 'Invalid eBay listing pagination cursor' };
+        index++;
+    }
+}
+
+function tradingList(bucket: 'ActiveList' | 'ScheduledList' | 'UnsoldList', page: ListingSearchPage) {
+    return { GetMyeBaySellingResponse: { [bucket]: {
+        ItemArray: { Item: page.items },
+        PaginationResult: { TotalNumberOfEntries: page.total, TotalNumberOfPages: page.totalPages },
+        NextCursor: page.nextCursor
+    } } };
+}
+
+async function completeListingDetails(locals: App.Locals, item: ListingSearchItem, requireStart: boolean): Promise<boolean> {
+    if ((requireStart && !item.ListingDetails.StartTime) || item.listingFormat === 'AUCTION') {
+        const result = await getMyEbayItem(locals, item.ItemID, ['ListingDetails', 'SellingStatus']);
+        if (result.status !== 200 || !('data' in result) || !result.data.GetItemResponse?.Item) {
+            console.error('Unable to retrieve listing details for', item.ItemID);
+            return false;
+        }
+        const original = result.data.GetItemResponse.Item;
+        item.ListingDetails.StartTime = original.ListingDetails?.StartTime ?? item.ListingDetails.StartTime;
+        if (item.listingFormat === 'AUCTION') {
+            const price = original.SellingStatus?.CurrentPrice;
+            if (price == null) {
+                console.error('Unable to retrieve auction current price for', item.ItemID);
+                return false;
+            }
+            item.SellingStatus.CurrentPrice = price;
+        }
+    }
+    return true;
+}
+
+export async function getMyEbaySellingActive(
+    locals: App.Locals, page = 1, entriesPerPage = 20, cursor?: ListingCursor
+): Promise<ListingResponse> {
+    const result = await listingPage(locals, 'activeListings', page, entriesPerPage, cursor);
+    if (!result.ok) return { status: result.status, message: result.message };
+    const userId = locals.session?.userId;
+    if (!userId) return { status: 401, message: 'A signed-in user is required' };
+    const processItem = async (item: ListingSearchItem): Promise<boolean> => {
+        if (!await completeListingDetails(locals, item, true)) return false;
+        if (!item.Title || item.SellingStatus.CurrentPrice == null || !Number.isFinite(Number(item.SellingStatus.CurrentPrice))) {
+            console.error('Active listing has incomplete title or price:', item.ItemID);
+            return false;
+        }
+        const startDate = new Date(item.ListingDetails.StartTime ?? '');
+        if (Number.isNaN(startDate.getTime())) {
+            console.error('Active listing has no valid start time:', item.ItemID);
+            return false;
+        }
+        const status = await updateActiveEbayItem(userId, item.ItemID, {
+            listedTime: startDate,
+            ...(item.Title ? { title: item.Title } : {}),
+            ...(item.PictureDetails.PictureURL[0] ? { pictureURL: item.PictureDetails.PictureURL[0] } : {})
+        }, true);
+        if (status !== StatusCodes.OK) {
+            console.error('Failed to update active listing metadata:', item.ItemID, status);
+            return false;
+        }
+        const metadata = await getEbayMetadata(userId, item.ItemID);
+        if (!metadata.ok && metadata.code !== StatusCodes.NotFound) {
+            console.error('Failed to read active listing metadata:', item.ItemID, metadata.code);
+            return false;
+        }
+        item.Metadata = metadata.ok ? metadata.data : {};
+        return true;
+    };
+    for (let index = 0; index < result.page.items.length; index += 10) {
+        const statuses = await Promise.all(result.page.items.slice(index, index + 10).map(processItem));
+        if (statuses.some((status) => !status)) return { status: 500, message: 'Failed to prepare active listing metadata' };
+    }
+    return { status: 200, data: tradingList('ActiveList', result.page) };
+}
+
+export async function getMyEbaySellingScheduled(locals: App.Locals, page = 1): Promise<ListingResponse> {
+    const result = await listingPage(locals, 'scheduledListings', page, 20);
+    if (!result.ok) return { status: result.status, message: result.message };
+    for (const item of result.page.items) {
+        if (!await completeListingDetails(locals, item, false)) return { status: 502, message: 'Failed to retrieve scheduled listing details' };
+    }
+    return { status: 200, data: tradingList('ScheduledList', result.page) };
+}
+
+export async function getMyEbaySellingUnsold(locals: App.Locals, page = 1): Promise<ListingResponse> {
+    if (!Number.isInteger(page) || page < 1) return { status: 400, message: 'Invalid listing page' };
+    const unsold: ListingSearchItem[] = [];
+    const seen = new Set<string>();
+    let cursor: ListingCursor | undefined;
+    let index = 0;
+    while (true) {
+        const result = await fetchListingSearchPage(locals, 'endedListings', 200, cursor);
+        if (!result.ok) return { status: result.status, message: result.message };
+        const current = result.page;
+        if (current.totalPages > 200 || current.items.some((item) => item.quantitySold === null || seen.has(item.ItemID))) {
+            return { status: 502, message: 'Cannot determine all unsold eBay listings' };
+        }
+        for (const item of current.items) {
+            if (seen.has(item.ItemID)) return { status: 502, message: 'Duplicate ended listing in eBay search' };
+            seen.add(item.ItemID);
+            if (item.quantitySold === 0) unsold.push(item);
+        }
+        if (!current.nextCursor) {
+            if (seen.size !== current.total || (current.totalPages > 0 && index + 1 !== current.totalPages)) {
+                return { status: 502, message: 'Incomplete ended listing pagination' };
+            }
+            const items = unsold.slice((page - 1) * 20, page * 20);
+            for (const item of items) {
+                if (!await completeListingDetails(locals, item, false)) return { status: 502, message: 'Failed to retrieve unsold listing details' };
+            }
+            return { status: 200, data: tradingList('UnsoldList', {
+                items, total: unsold.length, totalPages: Math.ceil(unsold.length / 20), nextCursor: null
+            }) };
+        }
+        cursor = nextListingCursor(current, index) ?? undefined;
+        if (!cursor || current.items.length === 0 || index + 1 >= current.totalPages) {
+            return { status: 502, message: 'Incomplete ended listing pagination' };
+        }
+        index++;
     }
 }
 
@@ -1212,337 +1228,6 @@ export async function findItemsByKeywords(locals: App.Locals, keywords: string, 
         return {
             status: 500,
             message: `Error performing keyword search: ${error}`
-        };
-    }
-}
-
-export async function getMyEbaySellingUnsold(locals: App.Locals, page: number = 1): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    // console.log(`getMyEbaySellingUnsold called, using access token: ${locals.ebayAccessToken}, for page: ${page}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetMyeBaySelling',
-    };
-
-    // console.log('getMyEbaySellingUnsold headers:', JSON.stringify(headers));
-
-    // Now build the XML body for the request
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <UnsoldList>
-            <Include>true</Include>
-            <Sort>StartTimeDescending</Sort>
-            <Pagination>
-                <EntriesPerPage>20</EntriesPerPage>
-                <PageNumber>${page}</PageNumber>
-            </Pagination>
-        </UnsoldList>
-    </GetMyeBaySellingRequest>`;
-
-    const options = {
-        // ... other options
-        isArray: (name: string, jpath: any, isLeafNode: any, isAttribute: any) => {
-            // Force 'item' tag to always be an array
-            if (name === "Item") {
-            return true;
-            }
-            return false; 
-        }
-    };
-
-    // console.log('getMyEbaySellingUnsold xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser(options);
-            // console.log(`getMyEbaySellingUnsold XMLdata: ${data}`);
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbaySellingUnsold data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbaySellingUnsold response.status: ${JSON.stringify(response.status)}`);
-
-            // See if any unsold items were returned
-            if (!jsonData.GetMyeBaySellingResponse?.UnsoldList) {
-                console.log('No sold items found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
-            }
-
-            const userId = locals?.session?.userId || '';
-
-            // Update: Store unsold items in the database
-            // for (const item of jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await updateActiveEbayItem(userId, itemId, startDate, true);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert active eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(userId, itemId);
-
-            //     if (!metadata.ok) {
-            //         // Create empty metadata object
-            //         item.Metadata = {};
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata.data;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`getMyEbaySellingUnsold data: ${JSON.stringify(data)}`);
-            console.log(`getMyEbaySellingUnsold response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbaySellingUnsold:', error);
-        return {
-            status: 500,
-            data: {}
-        };
-    }
-}
-
-export async function getMyEbaySellingScheduled(locals: App.Locals, page: number = 1): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    console.log(`getMyEbaySellingScheduled called, using access token: ${locals.ebayAccessToken}, for page: ${page}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetMyeBaySelling',
-    };
-
-    console.log('getMyEbaySellingScheduled headers:', JSON.stringify(headers));
-
-    // Now build the XML body for the request
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <ScheduledList>
-            <Sort>StartTimeDescending</Sort>
-            <Pagination>
-                <EntriesPerPage>20</EntriesPerPage>
-                <PageNumber>${page}</PageNumber>
-            </Pagination>
-        </ScheduledList>
-    </GetMyeBaySellingRequest>`;
-
-    console.log('getMyEbaySellingScheduled xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            console.log(`getMyEbaySellingScheduled data: ${JSON.stringify(jsonData)}`);
-            console.log(`getMyEbaySellingScheduled response.status: ${JSON.stringify(response.status)}`);
-
-            // See if any active items were returned
-            if (!jsonData.GetMyeBaySellingResponse?.ScheduledList) {
-                console.log('No scheduled items found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
-            }
-
-            const userId = locals?.session?.userId || '';
-
-            // // Update: Store active items in the database
-            // for (const item of jsonData.GetMyeBaySellingResponse.ActiveList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await updateActiveEbayItem(userId, itemId, startDate, true);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert active eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(userId, itemId);
-
-            //     if (metadata === StatusCodes) {
-            //         // Do nothing here, just a type guard
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`getMyEbaySellingScheduled data: ${JSON.stringify(data)}`);
-            console.log(`getMyEbaySellingScheduled response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbaySellingScheduled:', error);
-        return {
-            status: 500,
-            data: {}
-        };
-    }
-}
-
-export async function getMyEbaySellingSold(locals: App.Locals, page: number): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    console.log(`getMyEbaySellingSold called, using access token: ${locals.ebayAccessToken}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetMyeBaySelling',
-    };
-
-    console.log('getMyEbaySellingSold headers:', JSON.stringify(headers));
-
-    // Now build the XML body for the request
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetMyeBaySellingRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <SoldList>
-            <DurationInDays>60</DurationInDays>
-            <Sort>EndTimeDescending</Sort>
-            <Pagination>
-                <EntriesPerPage>20</EntriesPerPage>
-                <PageNumber>${page}</PageNumber>
-            </Pagination>
-        </SoldList>
-    </GetMyeBaySellingRequest>`;
-
-    console.log('getMyEbaySellingSold xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbaySellingSold data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbaySellingSold response.status: ${JSON.stringify(response.status)}`);
-
-            // Update: Store sold items in the database
-            // See if any sold items were returned
-            if (!jsonData.GetMyeBaySellingResponse?.SoldList) {
-                console.log('No sold items found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
-            }
-
-            // for (const item of jsonData.GetMyeBaySellingResponse.SoldList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await insertSoldEbayItems(itemId, startDate);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert sold eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(itemId);
-
-            //     if (metadata === StatusCodes) {
-            //         // Do nothing here, just a type guard
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`getMyEbaySellingActive data: ${JSON.stringify(data)}`);
-            console.log(`getMyEbaySellingActive response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbaySellingActive:', error);
-        return {
-            status: 500,
-            data: {}
         };
     }
 }
@@ -2034,111 +1719,6 @@ export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSe
             status: 500,
             message: error instanceof Error ? error.message : String(error),
             transportError: true
-        };
-    }
-}
-
-export async function getMyEbaySellerList(locals: App.Locals, page: number): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    // console.log(`getMyEbaySellerList called, using access token: ${locals.ebayAccessToken} and ItemID: ${ItemID}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetSellerList',
-    };
-
-    // console.log('getMyEbaySellerList headers:', JSON.stringify(headers));
-
-    const nowDate = new Date();
-    const pastDate = new Date(nowDate.getTime() - (120 * 24 * 60 * 60 * 1000)); // 120 days ago
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetSellerListRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <GranularityLevel>Fine</GranularityLevel>
-        <EndTimeFrom>${pastDate.toISOString()}</EndTimeFrom>
-        <EndTimeTo>${nowDate.toISOString()}</EndTimeTo>
-        <Sort>1</Sort>
-        <Pagination>
-            <EntriesPerPage>20</EntriesPerPage>
-            <PageNumber>${page}</PageNumber>
-        </Pagination>
-    </GetSellerListRequest>`;
-
-    console.log('getMyEbayItem xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-                // console.log(`getMyEbayItem data: ${JSON.stringify(jsonData)}`);
-                // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            if (!jsonData.GetSellerListResponse?.ItemArray?.Item) {
-                console.log('No items found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
-            }
-
-            // for (const item of jsonData.GetMyeBaySellingResponse.SoldList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await insertSoldEbayItems(itemId, startDate);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert sold eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(itemId);
-
-            //     if (metadata === StatusCodes) {
-            //         // Do nothing here, just a type guard
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            // console.log(`getMyEbayItem data: ${JSON.stringify(data)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbayItem:', error);
-        return {
-            status: 500,
-            data: {}
         };
     }
 }
@@ -2656,9 +2236,7 @@ export function buildAddItemXml(ebayAuthToken: string, item: any): string {
 }
 
 export async function addEbayItem(locals: App.Locals, xmlBody: any): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
-    console.log(`addEbayItem: called, using access token: ${locals.ebayAccessToken}`);
-
-    console.log('addEbayItem: AddItem XML:', xmlBody);
+    console.log('addEbayItem: called');
 
     const headers = {
         'Content-Type': 'text/xml',
@@ -2725,7 +2303,7 @@ export async function addEbayItem(locals: App.Locals, xmlBody: any): Promise<{ s
 }
 
 export async function delistEbayItem(locals: App.Locals, itemId: string): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
-    console.log(`ebayUtils: delistEbayItem called, using access token: ${locals.ebayAccessToken}, ItemId: ${itemId}`);
+    console.log(`ebayUtils: delistEbayItem called, ItemId: ${itemId}`);
 
     const headers = {
         'Content-Type': 'text/xml',
@@ -2746,8 +2324,6 @@ export async function delistEbayItem(locals: App.Locals, itemId: string): Promis
         <ItemID>${itemId}</ItemID>
         <EndingReason>Incorrect</EndingReason>
     </EndItemRequest>`;
-
-    console.log('ebayUtils: delistEbayItem xmlBody:', xmlBody);
 
     try {
         const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
@@ -2819,7 +2395,7 @@ function describeRelistEbayFailure(
 // `discountPercent` is a whole-number discount (0 = unchanged price); with `discount` it is applied to the live price but never below the floor.
 // End the prior listing before creating a replacement and moving its database references.
 export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId: string, discountPercent: number, discount?: RelistDiscountOptions): Promise<{ status: number; data: any; } | { status: number; message: string; requiresManualReview?: true; }> {
-    console.log(`ebayUtils: relistEbayItemsWithPriceChange called, using access token: ${locals.ebayAccessToken}, ItemId: ${itemId}, DiscountPercent: ${discountPercent}`);
+    console.log(`ebayUtils: relistEbayItemsWithPriceChange called, ItemId: ${itemId}, DiscountPercent: ${discountPercent}`);
 
     // Reject invalid caller settings before making any eBay requests.
     if (!Number.isInteger(discountPercent) || discountPercent < 0 || discountPercent > MAX_DISCOUNT_PERCENT) {
@@ -2878,11 +2454,16 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     clonedItem.StartPrice = newPrice;
 
     const addItemRequest = buildAddItemXml(locals.ebayAccessToken as string, clonedItem);
-    console.log(`relistEbayItemsWithPriceChange: addItemRequest=${JSON.stringify(addItemRequest)}`);
-
     const delistResult = await delistEbayItem(locals, itemId);
     const delistAck = 'data' in delistResult ? delistResult.data?.EndItemResponse?.Ack : undefined;
     if (delistResult.status !== 200 || !['Success', 'Warning'].includes(delistAck)) {
+        if ('transportError' in delistResult && delistResult.transportError) {
+            return {
+                status: 400,
+                message: `Whether listing ${itemId} was ended could not be confirmed. Check eBay before retrying. ${describeRelistEbayFailure('EndItem', delistResult)}`,
+                requiresManualReview: true
+            };
+        }
         return { status: 400, message: describeRelistEbayFailure('EndItem', delistResult) };
     }
 

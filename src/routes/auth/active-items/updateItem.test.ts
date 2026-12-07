@@ -5,7 +5,6 @@ import { getRelistAt } from '$lib/relistSchedule';
 // The page server module pulls in the eBay client, which is irrelevant to updateItem.
 vi.mock('$lib/server/ebayUtils', () => ({
 	getMyEbaySellingActive: vi.fn(),
-	getMyEbaySellingSold: vi.fn(),
 	findItemsByKeywords: vi.fn(),
 	relistEbayItemsWithPriceChange: vi.fn()
 }));

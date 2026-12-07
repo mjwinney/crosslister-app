@@ -38,6 +38,7 @@ type EbayActiveItem = {
 type SyncProgress = {
 	generation: string;
 	nextPage: number;
+	nextCursor?: string | null;
 	totalPages: number | null;
 	totalItems: number | null;
 	startedAt: Date;
@@ -166,7 +167,13 @@ export async function continueActiveInventorySync(userId: string, locals: App.Lo
 
 	const sync = claimed.sync;
 	try {
-		const response = await getMyEbaySellingActive(locals, sync.nextPage, PAGE_SIZE);
+		if (sync.nextPage > 1 && (!sync.nextCursor || sync.totalItems == null || sync.totalPages == null)) {
+			throw new InventorySyncError('Inventory sync pagination is incomplete. Please retry.');
+		}
+		const cursor = sync.nextPage > 1 && sync.nextCursor && sync.totalItems != null && sync.totalPages != null
+			? { value: sync.nextCursor, index: sync.nextPage - 1, total: sync.totalItems, totalPages: sync.totalPages }
+			: undefined;
+		const response = await getMyEbaySellingActive(locals, sync.nextPage, PAGE_SIZE, cursor);
 		if (response.status !== 200 || !('data' in response)) {
 			throw new InventorySyncError('Failed to retrieve active eBay listings. Check your eBay connection and try again.');
 		}
@@ -184,6 +191,10 @@ export async function continueActiveInventorySync(userId: string, locals: App.Lo
 		if (itemCount >= 25000) throw new InventorySyncError('The active inventory cannot be fully synced because eBay reached its 25,000-item limit');
 		if (sync.nextPage > 1 && (pageCount !== sync.totalPages || itemCount !== sync.totalItems || pageItems.length === 0)) {
 			throw new InventorySyncError('The active inventory changed during sync. Please retry.');
+		}
+		const lastPage = sync.nextPage >= pageCount;
+		if ((!lastPage && activeList.NextCursor !== String(sync.nextPage)) || (lastPage && activeList.NextCursor)) {
+			throw new InventorySyncError('eBay returned inconsistent active inventory pagination. Please retry.');
 		}
 
 		const snapshotItems = pageItems.map((item) => normalizedSnapshotItem(userId, sync.generation, item));
@@ -223,7 +234,6 @@ export async function continueActiveInventorySync(userId: string, locals: App.Lo
 				replaceOne: { filter: { userId, generation: sync.generation, itemId: item.itemId }, replacement: item, upsert: true }
 			})));
 		}
-		const lastPage = sync.nextPage >= pageCount;
 		if (lastPage) {
 			const count = await items.countDocuments({ userId, generation: sync.generation });
 			if (count !== itemCount) throw new InventorySyncError('The active inventory changed during sync. Please retry.');
@@ -251,7 +261,7 @@ export async function continueActiveInventorySync(userId: string, locals: App.Lo
 		}
 		const advanced = await states.findOneAndUpdate(
 			{ userId, 'sync.generation': sync.generation, 'sync.nextPage': sync.nextPage, 'sync.leaseId': leaseId },
-			{ $set: { 'sync.nextPage': sync.nextPage + 1, 'sync.totalPages': pageCount, 'sync.totalItems': itemCount, 'sync.updatedAt': new Date(), 'sync.leaseUntil': new Date(0), 'sync.leaseId': null } },
+			{ $set: { 'sync.nextPage': sync.nextPage + 1, 'sync.nextCursor': activeList.NextCursor, 'sync.totalPages': pageCount, 'sync.totalItems': itemCount, 'sync.updatedAt': new Date(), 'sync.leaseUntil': new Date(0), 'sync.leaseId': null } },
 			{ returnDocument: 'after' }
 		);
 		if (!advanced) throw new InventorySyncError('The inventory sync lease expired. Please retry.');

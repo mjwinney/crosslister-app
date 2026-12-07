@@ -6,7 +6,6 @@ vi.mock('$lib/server/ebayUtils', () => ({
 	getMyEbayOrders: vi.fn(),
 	getMyEbaySellingActive: vi.fn(),
 	getMyEbaySellingScheduled: vi.fn(),
-	getMyEbaySellingSold: vi.fn(),
 	findItemsByKeywords: vi.fn()
 }));
 

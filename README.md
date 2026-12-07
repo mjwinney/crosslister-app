@@ -39,7 +39,7 @@ You can preview the production build with `npm run preview`.
 
 ## eBay account identity
 
-The dashboard uses the eBay Identity API to retrieve the seller username when it is not already saved. The eBay application must have the `commerce.identity.readonly` OAuth scope available, and existing users must reconnect eBay to grant it. Existing connections can still refresh their previously granted scopes. Some users may receive an immutable ID instead of a username; the app does not save it as a seller username when it matches the returned user ID.
+The dashboard uses the eBay Identity API to retrieve the seller username when it is not already saved. Seller listing searches use the Listing API. The eBay application must have the `commerce.identity.readonly` and `sell.listing.read` OAuth scopes available, and existing users must reconnect eBay to grant them. Existing connections can still refresh their previously granted scopes, but cannot search listings until they grant the Listing scope. Some users may receive an immutable ID instead of a username; the app does not save it as a seller username when it matches the returned user ID.
 
 To require existing users to reconnect, first deploy the reauthorization-aware version of the app to all instances, then run this **once** in mongosh against the intended database:
 
@@ -56,6 +56,8 @@ The active-items page creates an inventory snapshot on the first visit. Keep the
 Snapshots and sync progress are stored per user in `ebay_active_inventory` and `ebay_active_inventory_sync`. A sync retrieves active listings in pages of 200, and refuses to publish incomplete results or inventories at eBay's 25,000-item response limit. On success, obsolete snapshots for that user are removed; unfinished snapshots use expiry as a fallback. Only one sync page per user is processed at a time; application-wide eBay quota management requires a separate shared rate limiter.
 
 The inventory snapshot stores active membership and indexed original-listing dates; listing details such as title, price, and images are stored in `ebayitemmetadatas`. Existing snapshots with duplicated details remain readable and are replaced on the next successful refresh. Listing metadata can update during a refresh even if that refresh does not complete.
+
+Listing search defaults to `https://graphqlapi.ebay.com/graphql`. Set `EBAY_GRAPHQL_ENDPOINT` to the appropriate GraphQL endpoint when using a different environment. The unsold page filters ended listings by quantities sold and must retrieve all ended listings; it reports an error if eBay cannot return a complete result. Existing relisting still uses Trading API calls.
 
 ## Migrate eBay items
 

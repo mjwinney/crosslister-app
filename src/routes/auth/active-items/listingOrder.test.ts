@@ -25,7 +25,8 @@ function activeResponse(items: object[], totalPages: number, total: number) {
 			GetMyeBaySellingResponse: {
 				ActiveList: {
 					ItemArray: { Item: items },
-					PaginationResult: { TotalNumberOfPages: totalPages, TotalNumberOfEntries: total }
+					PaginationResult: { TotalNumberOfPages: totalPages, TotalNumberOfEntries: total },
+					NextCursor: totalPages > 1 && items.length === 200 ? '1' : null
 				}
 			}
 		}
@@ -72,6 +73,7 @@ describe('active inventory snapshot', () => {
 		expect((await continueActiveInventorySync(USER, locals)).status).toBe('in_progress');
 		expect((await getActiveInventory(USER, 1, 'oldest', '')).hasSnapshot).toBe(false);
 		expect((await continueActiveInventorySync(USER, locals)).status).toBe('complete');
+		expect(active).toHaveBeenLastCalledWith(locals, 2, 200, { value: '1', index: 1, total: 201, totalPages: 2 });
 		active.mockClear();
 
 		const oldest = await getActiveInventory(USER, 1, 'oldest', '');

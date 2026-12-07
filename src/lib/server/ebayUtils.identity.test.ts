@@ -68,7 +68,8 @@ describe('eBay Identity authorization', () => {
 		expect(new URL(result.data).searchParams.get('scope')?.split(' ')).toEqual([
 			'https://api.ebay.com/oauth/api_scope/sell.inventory',
 			'https://api.ebay.com/oauth/api_scope/sell.fulfillment',
-			'https://api.ebay.com/oauth/api_scope/commerce.identity.readonly'
+			'https://api.ebay.com/oauth/api_scope/commerce.identity.readonly',
+			'https://api.ebay.com/oauth/api_scope/sell.listing.read'
 		]);
 	});
 
