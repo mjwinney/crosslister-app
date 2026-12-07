@@ -1,5 +1,5 @@
 import { StatusCodes, updateEbayToken } from '$lib/server/DatabaseUtils';
-import { getTokensFromEbayResponse, getUser } from '$lib/server/ebayUtils.js';
+import { getTokensFromEbayResponse } from '$lib/server/ebayUtils.js';
 
 export async function GET({ locals, url, cookies }) {
     console.log('eBay Auth Success Callback received');
@@ -37,6 +37,13 @@ export async function GET({ locals, url, cookies }) {
         });
     }
 
+    if (typeof result.data.access_token !== 'string' || !result.data.access_token ||
+        typeof result.data.refresh_token !== 'string' || !result.data.refresh_token ||
+        typeof result.data.expires_in !== 'number' || !Number.isFinite(result.data.expires_in) || result.data.expires_in <= 0) {
+        console.error('eBay Auth Success Callback: Incomplete token response');
+        return new Response('Incomplete token response from eBay.', { status: 502 });
+    }
+
     console.log(`eBay Auth Success Callback userId: ${userId}`);
     console.log(`eBay Auth Success Callback expires_in: ${result.data.expires_in}`);
 
@@ -45,7 +52,8 @@ export async function GET({ locals, url, cookies }) {
         userId,
         accessToken: result.data.access_token,
         refreshToken: result.data.refresh_token,
-        expiresIn: result.data.expires_in
+        expiresIn: result.data.expires_in,
+        reauthorizationRequired: false
     });
 
     console.log(`eBay Auth Success Callback updateEbayToken status: ${updatedStatus}`);

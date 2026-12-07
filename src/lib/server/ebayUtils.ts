@@ -564,7 +564,7 @@ export async function buildEbayAuthURL(state?: string): Promise<Result<string>> 
         client_id: EBAY_CLIENT_ID ?? '',
         redirect_uri: EBAY_RU_NAME ?? '',
         response_type: 'code',
-        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment',
+        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment https://api.ebay.com/oauth/api_scope/commerce.identity.readonly',
         prompt: 'login' // forces user to login each time for testing purposes
     });
     console.log('eBay OAuth requested scopes:', qsParams.get('scope'));
@@ -669,8 +669,7 @@ export async function refreshEbayToken(locals: App.Locals): Promise<boolean> {
     const basicAuth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
     const params = new URLSearchParams({
         grant_type: 'refresh_token',
-        refresh_token: locals.ebayRefreshToken || '',
-        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment'
+        refresh_token: locals.ebayRefreshToken || ''
     });
 
     try {
@@ -2144,103 +2143,6 @@ export async function getMyEbaySellerList(locals: App.Locals, page: number): Pro
     }
 }
 
-export async function getMyEbayOrderTransactions(locals: App.Locals, ItemID: string): Promise<{ status: number; data: any; } | { status: number; message: string; }> {
-    // console.log(`getMyEbayOrderTransactions called, using access token: ${locals.ebayAccessToken} and ItemID: ${ItemID}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetItemTransactions',
-    };
-
-    // console.log('getMyEbayOrderTransactions headers:', JSON.stringify(headers));
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetItemTransactionsRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <ItemID>${ItemID}</ItemID>
-        <IncludeFinalValueFee>true</IncludeFinalValueFee>
-    </GetItemTransactionsRequest>`;
-        // <OutputSelector>FinalValueFee</OutputSelector>
-
-    // console.log('getMyEbayOrderTransactions xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            console.log(`getMyEbayOrderTransactions data: ${JSON.stringify(jsonData)}`);
-            console.log(`getMyEbayOrderTransactions response.status: ${JSON.stringify(response.status)}`);
-
-            if (!jsonData.GetItemTransactionsResponse?.TransactionArray?.Transaction) {
-                console.log('No items found in the response.');
-                return {
-                    status: response.status,
-                    data: {}
-                };
-            }
-
-            // for (const item of jsonData.GetMyeBaySellingResponse.SoldList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await insertSoldEbayItems(itemId, startDate);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert sold eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(itemId);
-
-            //     if (metadata === StatusCodes) {
-            //         // Do nothing here, just a type guard
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            // console.log(`getMyEbayItem data: ${JSON.stringify(data)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: JSON.stringify(data)
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbayItem:', error);
-        return {
-            status: 500,
-            data: {}
-        };
-    }
-}
-
 export function mapGetItemToAddItem(source: any) {
     const item: any = {};
 
@@ -3027,69 +2929,47 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
 }
 
 export async function getUser(locals: App.Locals): Promise<Result<string>> {
-    console.log('getUser called');
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetUser',
-    };
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetUserRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-    </GetUserRequest>`;
+    if (!locals.ebayAccessToken || !env.EBAY_APIZ_ENDPOINT) {
+        console.error('eBay Identity lookup requires an access token and API endpoint');
+        return { status: 'error', message: 'eBay Identity API is not configured' };
+    }
 
     try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
+        const response = await fetch(`${env.EBAY_APIZ_ENDPOINT}commerce/identity/v1/user/`, {
+            method: 'GET',
+            headers: {
+                'Accept': 'application/json',
+                'Authorization': `Bearer ${locals.ebayAccessToken}`
+            }
         });
 
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-
-            console.log(`getUser response status: ${response.status}`);
-
-            // Extract UserID from the response
-            const userId = jsonData.GetUserResponse?.User?.UserID;
-
-            if (!userId) {
-                console.error('UserID not found in eBay GetUser response');
-                return {
-                    status: 'error',
-                    message: 'UserID not found in eBay response'
-                };
-            }
-
-            console.log(`getUser retrieved UserID: ${userId}`);
-
-            return {
-                status: 'success',
-                data: userId
-            };
-        } else {
-            console.error(`getUser error response: ${response.status} - ${data}`);
+        if (!response.ok) {
+            console.error(`eBay Identity getUser failed: HTTP ${response.status}`);
             return {
                 status: 'error',
-                message: `eBay API error: ${response.status}`
+                message: response.status === 401 || response.status === 403
+                    ? `eBay Identity API error: ${response.status}. Reconnect eBay and verify Identity API access.`
+                    : `eBay Identity API error: ${response.status}`
             };
         }
+
+        const data: unknown = await response.json();
+        if (typeof data !== 'object' || data === null || !('username' in data) ||
+            typeof data.username !== 'string' || !data.username.trim()) {
+            console.error('Username not found in eBay Identity response');
+            return { status: 'error', message: 'Username not found in eBay Identity response' };
+        }
+        if ('userId' in data && typeof data.userId === 'string' && data.username === data.userId) {
+            console.error('eBay Identity returned an immutable ID instead of a seller username');
+            return { status: 'error', message: 'eBay did not provide a seller username' };
+        }
+
+        return { status: 'success', data: data.username };
     } catch (error) {
-        console.error('Error getUser:', error);
+        console.error('Error retrieving eBay Identity user:', error);
         return {
             status: 'error',
-            message: `Error retrieving user: ${error}`
+            message: 'Error retrieving eBay user'
         };
     }
 }

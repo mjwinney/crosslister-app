@@ -79,10 +79,11 @@ export interface UpdateEbayTokenParams {
     browseToken?: string;
     browseExpiresIn?: number;
     sellerUsername?: string;
+    reauthorizationRequired?: boolean;
 }
 
 export async function updateEbayToken(params: UpdateEbayTokenParams): Promise<StatusCodes> {
-    const { userId, accessToken, refreshToken, expiresIn, browseToken, browseExpiresIn, sellerUsername } = params;
+    const { userId, accessToken, refreshToken, expiresIn, browseToken, browseExpiresIn, sellerUsername, reauthorizationRequired } = params;
     console.log(`updateEbayToken called for userId=${userId}`);
 
     // Ensure the database connection is established
@@ -115,7 +116,10 @@ export async function updateEbayToken(params: UpdateEbayTokenParams): Promise<St
         }
         if (sellerUsername !== undefined) {
             updateData.sellerUsername = sellerUsername;
-        }   
+        }
+        if (reauthorizationRequired !== undefined) {
+            updateData.reauthorizationRequired = reauthorizationRequired;
+        }
 
         // Use upsert to update the token if it exists or create a new entry if it doesn't
         const result = await EbayToken.updateOne({ userId }, updateData,
@@ -149,6 +153,7 @@ interface EbayInfo {
     refreshTokenStatus: 'valid' | 'expired';
     browseTokenStatus?: 'valid' | 'expired' | 'undefined';
     sellerUsername: string;
+    reauthorizationRequired: boolean;
 }
 
 // Combine them into a discriminated union
@@ -194,7 +199,8 @@ export async function getEbayTokensFromDB(userId: string) : Promise<Result<EbayI
             browseExpiresAt: ebayData.browseExpiresAt,
             refreshTokenStatus: refreshTokenExpired ? 'expired' : 'valid',
             browseTokenStatus,
-            sellerUsername: ebayData.sellerUsername
+            sellerUsername: ebayData.sellerUsername,
+            reauthorizationRequired: ebayData.reauthorizationRequired === true
         } };
 
     } catch (error) {

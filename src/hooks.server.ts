@@ -21,6 +21,13 @@ export async function handle({ event, resolve }) {
     event.locals.session = session.session;
     event.locals.user = session.user;
     const status = await getEbayTokensFromDB(session.user.id);
+    const ebayProtectedRoutes = [
+      "/auth/active-items",
+      "/auth/sold-items",
+      "/auth/unsold-items",
+      "/auth/dashboard",
+      "/auth/reports"
+    ];
 
     if (status.status === 'error') {
       console.log("Error fetching eBay tokens from DB:", status.message);
@@ -29,14 +36,6 @@ export async function handle({ event, resolve }) {
       event.locals.ebayRefreshToken = null;
       
       // Redirect to eBay auth if trying to access a protected eBay route
-      const ebayProtectedRoutes = [
-        "/auth/active-items",
-        "/auth/sold-items",
-        "/auth/unsold-items",
-        "/auth/dashboard",
-        "/auth/reports"
-      ];
-      
       if (ebayProtectedRoutes.includes(event.url.pathname)) {
         console.log("Missing eBay tokens on protected route, redirecting to /ebay-api/auth");
         const returnTo = `${event.url.pathname}${event.url.search}`;
@@ -49,31 +48,38 @@ export async function handle({ event, resolve }) {
       event.locals.ebayAccessToken = status.data.accessToken;
       event.locals.ebayRefreshToken = status.data.refreshToken;
       event.locals.ebaySellerUsername = status.data.sellerUsername;
-      
-      // Refresh Sell API token if expired
-      if (status.data.refreshTokenStatus === 'expired') {
-        console.log("Refresh token is expired or about to expire, refreshing Sell API token");
-        const refreshed = await refreshEbayToken(event.locals);
-        if (!refreshed) {
-          // Refresh token is invalid (e.g. invalid_grant); user must re-authorize with eBay
-          const reauthRoutes = ["/auth/active-items", "/auth/sold-items", "/auth/unsold-items", "/auth/dashboard", "/auth/reports"];
-          if (reauthRoutes.includes(event.url.pathname)) {
-            const returnTo = `${event.url.pathname}${event.url.search}`;
-            throw redirect(302, `/ebay-api/auth?returnTo=${encodeURIComponent(returnTo)}`);
+
+      if (status.data.reauthorizationRequired) {
+        if (ebayProtectedRoutes.includes(event.url.pathname)) {
+          const returnTo = `${event.url.pathname}${event.url.search}`;
+          throw redirect(302, `/ebay-api/auth?returnTo=${encodeURIComponent(returnTo)}`);
+        }
+        event.locals.ebayBrowseToken = status.data.browseToken;
+      } else {
+        // Refresh Sell API token if expired
+        if (status.data.refreshTokenStatus === 'expired') {
+          console.log("Refresh token is expired or about to expire, refreshing Sell API token");
+          const refreshed = await refreshEbayToken(event.locals);
+          if (!refreshed) {
+            // Refresh token is invalid (e.g. invalid_grant); user must re-authorize with eBay
+            if (ebayProtectedRoutes.includes(event.url.pathname)) {
+              const returnTo = `${event.url.pathname}${event.url.search}`;
+              throw redirect(302, `/ebay-api/auth?returnTo=${encodeURIComponent(returnTo)}`);
+            }
           }
         }
-      }
-      
-      // Refresh Browse token if expired or undefined
-      console.log(`Browse token status: ${status.data.browseTokenStatus}`);
-      if (status.data.browseTokenStatus === 'expired' || status.data.browseTokenStatus === 'undefined') {
-        console.log(`Browse token ${status.data.browseTokenStatus}, fetching fresh token`);
-        const browseResult = await getBrowseApiToken(session.user.id);
-        if (browseResult.status === 'success') {
-          event.locals.ebayBrowseToken = browseResult.data.access_token;
+
+        // Refresh Browse token if expired or undefined
+        console.log(`Browse token status: ${status.data.browseTokenStatus}`);
+        if (status.data.browseTokenStatus === 'expired' || status.data.browseTokenStatus === 'undefined') {
+          console.log(`Browse token ${status.data.browseTokenStatus}, fetching fresh token`);
+          const browseResult = await getBrowseApiToken(session.user.id);
+          if (browseResult.status === 'success') {
+            event.locals.ebayBrowseToken = browseResult.data.access_token;
+          }
+        } else {
+          event.locals.ebayBrowseToken = status.data.browseToken;
         }
-      } else {
-        event.locals.ebayBrowseToken = status.data.browseToken;
       }
     }
   }

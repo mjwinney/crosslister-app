@@ -37,6 +37,18 @@ You can preview the production build with `npm run preview`.
 
 > To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
 
+## eBay account identity
+
+The dashboard uses the eBay Identity API to retrieve the seller username when it is not already saved. The eBay application must have the `commerce.identity.readonly` OAuth scope available, and existing users must reconnect eBay to grant it. Existing connections can still refresh their previously granted scopes. Some users may receive an immutable ID instead of a username; the app does not save it as a seller username when it matches the returned user ID.
+
+To require existing users to reconnect, first deploy the reauthorization-aware version of the app to all instances, then run this **once** in mongosh against the intended database:
+
+```javascript
+db.ebaytokens.updateMany({}, { $set: { reauthorizationRequired: true } })
+```
+
+Marked users are redirected to eBay when they next visit a protected eBay page, including in an existing session. Their saved credentials and seller username remain intact, and the flag is cleared when new credentials are saved after successful consent. Running the update again will also mark users who have already reconnected.
+
 ## eBay active inventory
 
 The active-items page creates an inventory snapshot on the first visit. Keep the page open until the initial sync completes; an interrupted sync resumes or restarts on the next visit. Sorting, paging, and title search use the saved snapshot rather than querying eBay. Use **Refresh inventory** to sync again; the previous snapshot stays available until the refresh succeeds. Listings and prices can be stale between refreshes.

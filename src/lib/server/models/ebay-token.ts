@@ -9,6 +9,7 @@ const EbayTokenSchema = new mongoose.Schema({
     browseToken: { type: String, required: true },
     browseExpiresAt: { type: Date, required: true },
     sellerUsername: { type: String, required: true },
+    reauthorizationRequired: { type: Boolean, default: false },
     // Add other relevant fields like creation date, user ID, etc.
     createdAt: { type: Date, default: Date.now },
 });

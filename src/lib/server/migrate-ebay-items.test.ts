@@ -63,6 +63,26 @@ afterAll(async () => {
 	await stopTestMongo();
 });
 
+describe('eBay reauthorization flag', () => {
+	it('preserves the flag during refresh and clears it only when requested', async () => {
+		expect(await database.updateEbayToken({
+			userId, accessToken: 'access', refreshToken: 'refresh', expiresIn: 7200, sellerUsername: 'seller'
+		})).toBe(database.StatusCodes.OK);
+		await client.db().collection('ebaytokens').updateOne({ userId }, { $unset: { reauthorizationRequired: '' } });
+		expect(await database.getEbayTokensFromDB(userId)).toMatchObject({
+			status: 'success', data: { reauthorizationRequired: false }
+		});
+		await client.db().collection('ebaytokens').updateOne({ userId }, { $set: { reauthorizationRequired: true } });
+		expect(await database.updateEbayToken({ userId, accessToken: 'refreshed' })).toBe(database.StatusCodes.OK);
+		const flagged = await database.getEbayTokensFromDB(userId);
+		expect(flagged).toMatchObject({ status: 'success', data: { reauthorizationRequired: true, sellerUsername: 'seller' } });
+		expect(await database.updateEbayToken({ userId, reauthorizationRequired: false })).toBe(database.StatusCodes.OK);
+		expect(await database.getEbayTokensFromDB(userId)).toMatchObject({
+			status: 'success', data: { reauthorizationRequired: false, sellerUsername: 'seller' }
+		});
+	});
+});
+
 describe('sold page order trace', () => {
 	it('logs only the selected item and financial fields when tracing is enabled', async () => {
 		env.EBAY_ORDER_TRACE_ITEM_ID = '147655690984';
