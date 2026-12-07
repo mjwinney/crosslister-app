@@ -131,6 +131,7 @@ export async function fetchListingSearchPage(
 		sort: { field: 'START_TIME', sortOrder: 'DESC' }
 	};
 	try {
+		console.log('sellerListingSearch request:', { bucket, pageIndex: cursor?.index ?? 0, pageSize });
 		const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT || 'https://graphqlapi.ebay.com/graphql', {
 			method: 'POST',
 			headers: { Authorization: `Bearer ${locals.ebayAccessToken}`, 'Content-Type': 'application/json' },
@@ -161,6 +162,10 @@ export async function fetchListingSearchPage(
 			console.error('eBay listing search returned incomplete listings or pagination');
 			return { ok: false, status: 502, message: 'eBay listing search returned incomplete data' };
 		}
+		console.log('sellerListingSearch response:', {
+			bucket, pageIndex: cursor?.index ?? 0, count: listings.length, total, totalPages,
+			hasNextPage: Boolean(data.pagination?.nextCursor)
+		});
 		return { ok: true, page: {
 			items: listings.map((entry) => mapListing(entry.listing!)),
 			total, totalPages, nextCursor: data.pagination?.nextCursor ?? null

@@ -59,6 +59,8 @@ The inventory snapshot stores active membership and indexed original-listing dat
 
 Listing search defaults to `https://graphqlapi.ebay.com/graphql`. Set `EBAY_GRAPHQL_ENDPOINT` to the appropriate GraphQL endpoint when using a different environment. The unsold page filters ended listings by quantities sold and must retrieve all ended listings; it reports an error if eBay cannot return a complete result. Existing relisting still uses Trading API calls.
 
+Server logs prefixed `sellerListingSearch` show which listing method was called and the request and response pagination counts. They do not include access tokens or listing contents.
+
 ## Migrate eBay items
 
 eBay items remain in `ebayitemmetadatas`, keyed by `userId` and `itemId`. Listing details are embedded in `listing`, sale details in `sold`, and purchase and relist fields remain at the top level. The app can read both the old and new layouts while users are migrated. `ebaysolds` is a separate per-user sync checkpoint and is not changed.

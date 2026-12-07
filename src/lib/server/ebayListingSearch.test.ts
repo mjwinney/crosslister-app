@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fetchListingSearchPage } from './ebayListingSearch';
-import { getMyEbaySellingScheduled, getMyEbaySellingUnsold } from './ebayUtils';
+import { getMyEbaySellingActive, getMyEbaySellingScheduled, getMyEbaySellingUnsold } from './ebayUtils';
 
 const locals = { ebayAccessToken: 'test-token', session: { userId: 'user-1' } } as App.Locals;
 
@@ -26,6 +26,28 @@ afterEach(() => {
 });
 
 describe('eBay listing search', () => {
+	it('traces each entry point and search request without logging credentials or listing contents', async () => {
+		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(searchPage('activeListings', null, 0, 0, null))
+			.mockResolvedValueOnce(searchPage('scheduledListings', [listing('private-id', 0)], 1, 1, null))
+			.mockResolvedValueOnce(searchPage('endedListings', null, 0, 0, null)));
+
+		expect((await getMyEbaySellingActive(locals)).status).toBe(200);
+		expect((await getMyEbaySellingScheduled(locals)).status).toBe(200);
+		expect((await getMyEbaySellingUnsold(locals)).status).toBe(200);
+
+		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingActive called', { page: 1, entriesPerPage: 20 });
+		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingScheduled called', { page: 1 });
+		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingUnsold called', { page: 1 });
+		expect(log).toHaveBeenCalledWith('sellerListingSearch request:', { bucket: 'activeListings', pageIndex: 0, pageSize: 20 });
+		expect(log).toHaveBeenCalledWith('sellerListingSearch response:', {
+			bucket: 'endedListings', pageIndex: 0, count: 0, total: 0, totalPages: 0, hasNextPage: false
+		});
+		expect(JSON.stringify(log.mock.calls)).not.toContain('test-token');
+		expect(JSON.stringify(log.mock.calls)).not.toContain('private-id');
+	});
+
 	it('selects sellerListingSearch and maps the listing into the existing page shape', async () => {
 		const fetchMock = vi.fn().mockResolvedValue(searchPage('scheduledListings', [listing('1', 0)], 1, 1, null));
 		vi.stubGlobal('fetch', fetchMock);

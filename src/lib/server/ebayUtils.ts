@@ -989,6 +989,7 @@ async function completeListingDetails(locals: App.Locals, item: ListingSearchIte
 export async function getMyEbaySellingActive(
     locals: App.Locals, page = 1, entriesPerPage = 20, cursor?: ListingCursor
 ): Promise<ListingResponse> {
+    console.log('sellerListingSearch: getMyEbaySellingActive called', { page, entriesPerPage });
     const result = await listingPage(locals, 'activeListings', page, entriesPerPage, cursor);
     if (!result.ok) return { status: result.status, message: result.message };
     const userId = locals.session?.userId;
@@ -1029,6 +1030,7 @@ export async function getMyEbaySellingActive(
 }
 
 export async function getMyEbaySellingScheduled(locals: App.Locals, page = 1): Promise<ListingResponse> {
+    console.log('sellerListingSearch: getMyEbaySellingScheduled called', { page });
     const result = await listingPage(locals, 'scheduledListings', page, 20);
     if (!result.ok) return { status: result.status, message: result.message };
     for (const item of result.page.items) {
@@ -1038,6 +1040,7 @@ export async function getMyEbaySellingScheduled(locals: App.Locals, page = 1): P
 }
 
 export async function getMyEbaySellingUnsold(locals: App.Locals, page = 1): Promise<ListingResponse> {
+    console.log('sellerListingSearch: getMyEbaySellingUnsold called', { page });
     if (!Number.isInteger(page) || page < 1) return { status: 400, message: 'Invalid listing page' };
     const unsold: ListingSearchItem[] = [];
     const seen = new Set<string>();

@@ -173,6 +173,7 @@ export async function continueActiveInventorySync(userId: string, locals: App.Lo
 		const cursor = sync.nextPage > 1 && sync.nextCursor && sync.totalItems != null && sync.totalPages != null
 			? { value: sync.nextCursor, index: sync.nextPage - 1, total: sync.totalItems, totalPages: sync.totalPages }
 			: undefined;
+		console.log('sellerListingSearch: continueActiveInventorySync fetching page', { page: sync.nextPage, pageSize: PAGE_SIZE });
 		const response = await getMyEbaySellingActive(locals, sync.nextPage, PAGE_SIZE, cursor);
 		if (response.status !== 200 || !('data' in response)) {
 			throw new InventorySyncError('Failed to retrieve active eBay listings. Check your eBay connection and try again.');
