@@ -18,7 +18,7 @@ const active = vi.mocked(getMyEbaySellingActive);
 const USER = 'user-1';
 const locals = { session: { userId: USER }, ebayAccessToken: 'test' } as App.Locals;
 
-function activeResponse(items: object[], totalPages: number, total: number) {
+function activeResponse(items: object[], totalPages: number, total: number, nextCursor?: string | null) {
 	return {
 		status: 200,
 		data: {
@@ -26,7 +26,7 @@ function activeResponse(items: object[], totalPages: number, total: number) {
 				ActiveList: {
 					ItemArray: { Item: items },
 					PaginationResult: { TotalNumberOfPages: totalPages, TotalNumberOfEntries: total },
-					NextCursor: totalPages > 1 && items.length === 200 ? '1' : null
+					NextCursor: nextCursor === undefined ? (totalPages > 1 && items.length === 200 ? '1' : null) : nextCursor
 				}
 			}
 		}
@@ -66,6 +66,34 @@ async function seedSnapshot() {
 }
 
 describe('active inventory snapshot', () => {
+	it('passes opaque cursors through all four pages before publishing 650 items', async () => {
+		const makePage = (start: number, count: number) => Array.from({ length: count }, (_, index) => ({
+			ItemID: `item-${start + index}`, Title: `Item ${start + index}`,
+			ListingDetails: { StartTime: '2026-06-01T00:00:00Z' }
+		}));
+		active.mockResolvedValueOnce(activeResponse(makePage(0, 200), 4, 650, 'cursor-one'))
+			.mockResolvedValueOnce(activeResponse(makePage(200, 200), 4, 650, 'cursor-two'))
+			.mockResolvedValueOnce(activeResponse(makePage(400, 200), 4, 650, 'cursor-three'))
+			.mockResolvedValueOnce(activeResponse(makePage(600, 50), 4, 650, null));
+		await beginActiveInventorySync(USER);
+		for (let page = 1; page <= 4; page++) {
+			expect((await continueActiveInventorySync(USER, locals)).status).toBe(page === 4 ? 'complete' : 'in_progress');
+		}
+		expect(active).toHaveBeenNthCalledWith(2, locals, 2, 200, { value: 'cursor-one', index: 1, total: 650, totalPages: 4 });
+		expect(active).toHaveBeenNthCalledWith(3, locals, 3, 200, { value: 'cursor-two', index: 2, total: 650, totalPages: 4 });
+		expect(active).toHaveBeenNthCalledWith(4, locals, 4, 200, { value: 'cursor-three', index: 3, total: 650, totalPages: 4 });
+		expect((await getActiveInventory(USER, 1, 'oldest', '')).totalItems).toBe(650);
+	});
+
+	it('rejects a repeated cursor rather than publishing an incomplete snapshot', async () => {
+		active.mockResolvedValueOnce(activeResponse(regularItems, 3, 401, 'same-cursor'))
+			.mockResolvedValueOnce(activeResponse(regularItems, 3, 401, 'same-cursor'));
+		await beginActiveInventorySync(USER);
+		await continueActiveInventorySync(USER, locals);
+		await expect(continueActiveInventorySync(USER, locals)).rejects.toThrow('inconsistent active inventory pagination');
+		expect((await getActiveInventory(USER, 1, 'oldest', '')).hasSnapshot).toBe(false);
+	});
+
 	it('publishes the snapshot only after the initial sync completes and sorts across pages without eBay calls', async () => {
 		active.mockResolvedValueOnce(activeResponse(regularItems, 2, 201));
 		active.mockResolvedValueOnce(activeResponse([relisted], 2, 201));
@@ -119,6 +147,17 @@ describe('active inventory snapshot', () => {
 		expect((await getActiveInventory(USER, 1, 'oldest', '')).normalizedItems[0]).toMatchObject({
 			title: 'Relisted jacket', price: '24.5', imageUrl: 'thumbnail', condition: 'Used', category: 'Clothing', description: 'A jacket'
 		});
+	});
+
+	it('preserves a saved condition when eBay does not return one during refresh', async () => {
+		const connection = await database.connectToDatabase();
+		await connection.db!.collection('ebayitemmetadatas').insertOne({
+			userId: USER, itemId: 'relisted', listing: { condition: 'Used' }
+		});
+		await beginActiveInventorySync(USER);
+		active.mockResolvedValueOnce(activeResponse([relisted], 1, 1));
+		expect((await continueActiveInventorySync(USER, locals)).status).toBe('complete');
+		expect((await getActiveInventory(USER, 1, 'oldest', '')).normalizedItems[0].condition).toBe('Used');
 	});
 
 	it('searches metadata before pagination without matching another user’s metadata', async () => {

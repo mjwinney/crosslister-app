@@ -70,7 +70,6 @@ export async function handle({ event, resolve }) {
         }
 
         // Refresh Browse token if expired or undefined
-        console.log(`Browse token status: ${status.data.browseTokenStatus}`);
         if (status.data.browseTokenStatus === 'expired' || status.data.browseTokenStatus === 'undefined') {
           console.log(`Browse token ${status.data.browseTokenStatus}, fetching fresh token`);
           const browseResult = await getBrowseApiToken(session.user.id);

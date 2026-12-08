@@ -926,9 +926,7 @@ type ListingPageResult = { ok: true; page: ListingSearchPage } | { ok: false; st
 
 function nextListingCursor(page: ListingSearchPage, index: number): ListingCursor | null {
     if (!page.nextCursor) return null;
-    const cursorIndex = Number(page.nextCursor);
-    if (!Number.isInteger(cursorIndex) || cursorIndex !== index + 1) return null;
-    return { value: page.nextCursor, index: cursorIndex, total: page.total, totalPages: page.totalPages };
+    return { value: page.nextCursor, index: index + 1, total: page.total, totalPages: page.totalPages };
 }
 
 async function listingPage(
@@ -950,6 +948,9 @@ async function listingPage(
         if (index === page - 1) return result;
         if (!result.page.nextCursor && index + 1 >= result.page.totalPages) {
             return { ok: true, page: { ...result.page, items: [] } };
+        }
+        if (result.page.nextCursor === cursor?.value) {
+            return { ok: false, status: 502, message: 'Repeated eBay listing pagination cursor' };
         }
         cursor = nextListingCursor(result.page, index) ?? undefined;
         if (!cursor) return { ok: false, status: 502, message: 'Invalid eBay listing pagination cursor' };
@@ -989,7 +990,6 @@ async function completeListingDetails(locals: App.Locals, item: ListingSearchIte
 export async function getMyEbaySellingActive(
     locals: App.Locals, page = 1, entriesPerPage = 20, cursor?: ListingCursor
 ): Promise<ListingResponse> {
-    console.log('sellerListingSearch: getMyEbaySellingActive called', { page, entriesPerPage });
     const result = await listingPage(locals, 'activeListings', page, entriesPerPage, cursor);
     if (!result.ok) return { status: result.status, message: result.message };
     const userId = locals.session?.userId;
@@ -1030,7 +1030,6 @@ export async function getMyEbaySellingActive(
 }
 
 export async function getMyEbaySellingScheduled(locals: App.Locals, page = 1): Promise<ListingResponse> {
-    console.log('sellerListingSearch: getMyEbaySellingScheduled called', { page });
     const result = await listingPage(locals, 'scheduledListings', page, 20);
     if (!result.ok) return { status: result.status, message: result.message };
     for (const item of result.page.items) {
@@ -1040,7 +1039,6 @@ export async function getMyEbaySellingScheduled(locals: App.Locals, page = 1): P
 }
 
 export async function getMyEbaySellingUnsold(locals: App.Locals, page = 1): Promise<ListingResponse> {
-    console.log('sellerListingSearch: getMyEbaySellingUnsold called', { page });
     if (!Number.isInteger(page) || page < 1) return { status: 400, message: 'Invalid listing page' };
     const unsold: ListingSearchItem[] = [];
     const seen = new Set<string>();
@@ -1069,6 +1067,9 @@ export async function getMyEbaySellingUnsold(locals: App.Locals, page = 1): Prom
             return { status: 200, data: tradingList('UnsoldList', {
                 items, total: unsold.length, totalPages: Math.ceil(unsold.length / 20), nextCursor: null
             }) };
+        }
+        if (current.nextCursor === cursor?.value) {
+            return { status: 502, message: 'Repeated eBay listing pagination cursor' };
         }
         cursor = nextListingCursor(current, index) ?? undefined;
         if (!cursor || current.items.length === 0 || index + 1 >= current.totalPages) {

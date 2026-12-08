@@ -48,8 +48,33 @@ type SearchData = {
 		errorCode?: string;
 		errorMessage?: string;
 	}>> };
-	errors?: { message?: string }[];
+	errors?: { message?: string; path?: (string | number)[] }[];
 };
+
+function summarizeGraphqlErrors(errors: NonNullable<SearchData['errors']>) {
+	const summary = new Map<string, { message: string; path: string; count: number }>();
+	for (const error of errors) {
+		const message = error.message ?? 'Unknown GraphQL error';
+		const path = Array.isArray(error.path)
+			? error.path.map((part) => typeof part === 'number' ? '[]' :
+				typeof part === 'string' && /^[_A-Za-z][_0-9A-Za-z]*$/.test(part) ? part : '[invalid]').join('.')
+			: '(not provided)';
+		const key = JSON.stringify([message, path]);
+		const entry = summary.get(key);
+		if (entry) entry.count++;
+		else summary.set(key, { message, path, count: 1 });
+	}
+	return [...summary.values()];
+}
+
+function isOptionalActiveConditionError(error: NonNullable<SearchData['errors']>[number]): boolean {
+	const path = error.path;
+	return Array.isArray(path) && path.length === 8 &&
+		path[0] === 'sellerListingSearch' && path[1] === 'activeListings' &&
+		path[2] === 'listings' && typeof path[3] === 'number' && Number.isInteger(path[3]) && path[3] >= 0 &&
+		path[4] === 'listing' && path[5] === 'sellerProduct' &&
+		path[6] === 'itemCondition' && path[7] === 'displayName';
+}
 
 const LISTING_FIELDS = `
 	listingId
@@ -131,7 +156,6 @@ export async function fetchListingSearchPage(
 		sort: { field: 'START_TIME', sortOrder: 'DESC' }
 	};
 	try {
-		console.log('sellerListingSearch request:', { bucket, pageIndex: cursor?.index ?? 0, pageSize });
 		const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT || 'https://graphqlapi.ebay.com/graphql', {
 			method: 'POST',
 			headers: { Authorization: `Bearer ${locals.ebayAccessToken}`, 'Content-Type': 'application/json' },
@@ -143,8 +167,12 @@ export async function fetchListingSearchPage(
 		}
 		const result: SearchData = await response.json();
 		if (result.errors?.length) {
-			console.error('eBay listing search GraphQL errors:', result.errors.map((error) => error.message));
-			return { ok: false, status: 502, message: 'eBay listing search returned GraphQL errors' };
+			const errors = summarizeGraphqlErrors(result.errors);
+			if (bucket !== 'activeListings' || !result.errors.every(isOptionalActiveConditionError)) {
+				console.error('eBay listing search GraphQL errors:', errors);
+				return { ok: false, status: 502, message: 'eBay listing search returned GraphQL errors' };
+			}
+			console.warn('eBay listing search returned unavailable active listing conditions:', errors);
 		}
 		const data = result.data?.sellerListingSearch?.[bucket];
 		if (!data || data.__typename !== 'SellerListings' || (data.listings != null && !Array.isArray(data.listings))) {
@@ -162,10 +190,6 @@ export async function fetchListingSearchPage(
 			console.error('eBay listing search returned incomplete listings or pagination');
 			return { ok: false, status: 502, message: 'eBay listing search returned incomplete data' };
 		}
-		console.log('sellerListingSearch response:', {
-			bucket, pageIndex: cursor?.index ?? 0, count: listings.length, total, totalPages,
-			hasNextPage: Boolean(data.pagination?.nextCursor)
-		});
 		return { ok: true, page: {
 			items: listings.map((entry) => mapListing(entry.listing!)),
 			total, totalPages, nextCursor: data.pagination?.nextCursor ?? null

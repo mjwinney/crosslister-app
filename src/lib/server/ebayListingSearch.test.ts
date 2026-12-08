@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe('eBay listing search', () => {
-	it('traces each entry point and search request without logging credentials or listing contents', async () => {
+	it('does not emit listing search traces', async () => {
 		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 		vi.stubGlobal('fetch', vi.fn()
 			.mockResolvedValueOnce(searchPage('activeListings', null, 0, 0, null))
@@ -37,15 +37,7 @@ describe('eBay listing search', () => {
 		expect((await getMyEbaySellingScheduled(locals)).status).toBe(200);
 		expect((await getMyEbaySellingUnsold(locals)).status).toBe(200);
 
-		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingActive called', { page: 1, entriesPerPage: 20 });
-		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingScheduled called', { page: 1 });
-		expect(log).toHaveBeenCalledWith('sellerListingSearch: getMyEbaySellingUnsold called', { page: 1 });
-		expect(log).toHaveBeenCalledWith('sellerListingSearch request:', { bucket: 'activeListings', pageIndex: 0, pageSize: 20 });
-		expect(log).toHaveBeenCalledWith('sellerListingSearch response:', {
-			bucket: 'endedListings', pageIndex: 0, count: 0, total: 0, totalPages: 0, hasNextPage: false
-		});
-		expect(JSON.stringify(log.mock.calls)).not.toContain('test-token');
-		expect(JSON.stringify(log.mock.calls)).not.toContain('private-id');
+		expect(log).not.toHaveBeenCalled();
 	});
 
 	it('selects sellerListingSearch and maps the listing into the existing page shape', async () => {
@@ -71,13 +63,13 @@ describe('eBay listing search', () => {
 
 	it('follows search cursors when requesting a later scheduled page', async () => {
 		const fetchMock = vi.fn()
-			.mockResolvedValueOnce(searchPage('scheduledListings', [listing('1', 0)], 2, 2, '1'))
+			.mockResolvedValueOnce(searchPage('scheduledListings', [listing('1', 0)], 2, 2, 'opaque-cursor'))
 			.mockResolvedValueOnce(searchPage('scheduledListings', [listing('2', 0)], 2, 2, null));
 		vi.stubGlobal('fetch', fetchMock);
 		const result = await getMyEbaySellingScheduled(locals, 2);
 		if (!('data' in result)) throw new Error(result.message);
 		expect(result.data.GetMyeBaySellingResponse.ScheduledList.ItemArray.Item[0].ItemID).toBe('2');
-		expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables.input.pagination).toEqual({ pageCursor: '1', pageIndex: 1 });
+		expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables.input.pagination).toEqual({ pageCursor: 'opaque-cursor', pageIndex: 1 });
 	});
 
 	it('rejects GraphQL errors and incomplete listing references', async () => {
@@ -92,10 +84,70 @@ describe('eBay listing search', () => {
 		expect((await fetchListingSearchPage(locals, 'activeListings', 20)).ok).toBe(false);
 	});
 
+	it('groups GraphQL errors by field path without logging listing indexes', async () => {
+		const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+			data: { sellerListingSearch: { activeListings: { __typename: 'SellerListings' } } },
+			errors: [
+				{ message: 'Data unavailable', path: ['sellerListingSearch', 'activeListings', 'listings', 0, 'listing', 'sellerProduct'] },
+				{ message: 'Data unavailable', path: ['sellerListingSearch', 'activeListings', 'listings', 42, 'listing', 'sellerProduct'] },
+				{ message: 'Other error' }
+			]
+		})));
+		expect((await fetchListingSearchPage(locals, 'activeListings', 200)).ok).toBe(false);
+		expect(log).toHaveBeenCalledWith('eBay listing search GraphQL errors:', [
+			{ message: 'Data unavailable', path: 'sellerListingSearch.activeListings.listings.[].listing.sellerProduct', count: 2 },
+			{ message: 'Other error', path: '(not provided)', count: 1 }
+		]);
+	});
+
+	it('accepts unavailable active condition labels while continuing to the next page', async () => {
+		const first = listing('1', 0);
+		const second = listing('2', 0);
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(Response.json({
+				data: { sellerListingSearch: { activeListings: {
+					__typename: 'SellerListings', listings: [first],
+					pagination: { totalElements: 2, totalPages: 2, nextCursor: '1' }
+				} } },
+				errors: [{ message: 'Data unavailable', path: [
+					'sellerListingSearch', 'activeListings', 'listings', 0, 'listing', 'sellerProduct', 'itemCondition', 'displayName'
+				] }]
+			}))
+			.mockResolvedValueOnce(searchPage('activeListings', [second], 2, 2, null));
+		vi.stubGlobal('fetch', fetchMock);
+		const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+		const page = await fetchListingSearchPage(locals, 'activeListings', 200);
+		expect(page.ok).toBe(true);
+		if (!page.ok) throw new Error(page.message);
+		expect(page.page.items[0]).toMatchObject({ ItemID: '1', Title: 'Listing 1' });
+		expect(warn).toHaveBeenCalledOnce();
+		expect(await fetchListingSearchPage(locals, 'activeListings', 200, {
+			value: page.page.nextCursor!, index: 1, total: page.page.total, totalPages: page.page.totalPages
+		})).toMatchObject({ ok: true, page: { items: [{ ItemID: '2' }], nextCursor: null } });
+	});
+
+	it('rejects mixed or unscoped condition errors and missing listing data', async () => {
+		const conditionError = { message: 'Data unavailable', path: [
+			'sellerListingSearch', 'activeListings', 'listings', 0, 'listing', 'sellerProduct', 'itemCondition', 'displayName'
+		] };
+		const data = { sellerListingSearch: { activeListings: {
+			__typename: 'SellerListings', listings: [listing('1', 0)],
+			pagination: { totalElements: 1, totalPages: 1, nextCursor: null }
+		} } };
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(Response.json({ data, errors: [conditionError, { message: 'Other error' }] }))
+			.mockResolvedValueOnce(Response.json({ data, errors: [{ ...conditionError, path: undefined }] }))
+			.mockResolvedValueOnce(Response.json({ errors: [conditionError] })));
+		for (let i = 0; i < 3; i++) {
+			expect((await fetchListingSearchPage(locals, 'activeListings', 200)).ok).toBe(false);
+		}
+	});
+
 	it('filters sold listings before paginating and forwards the next cursor', async () => {
 		const first = Array.from({ length: 20 }, (_, i) => listing(String(i), i === 0 ? 1 : 0));
 		const fetchMock = vi.fn()
-			.mockResolvedValueOnce(searchPage('endedListings', first, 22, 2, '1'))
+			.mockResolvedValueOnce(searchPage('endedListings', first, 22, 2, 'opaque-cursor'))
 			.mockResolvedValueOnce(searchPage('endedListings', [listing('20', 0), listing('21', 0)], 22, 2, null));
 		vi.stubGlobal('fetch', fetchMock);
 		const result = await getMyEbaySellingUnsold(locals, 2);
@@ -105,7 +157,14 @@ describe('eBay listing search', () => {
 			ItemArray: { Item: [{ ItemID: '21' }] },
 			PaginationResult: { TotalNumberOfEntries: 21, TotalNumberOfPages: 2 }
 		});
-		expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables.input.pagination).toEqual({ pageCursor: '1', pageIndex: 1 });
+		expect(JSON.parse(fetchMock.mock.calls[1][1].body).variables.input.pagination).toEqual({ pageCursor: 'opaque-cursor', pageIndex: 1 });
+	});
+
+	it('rejects repeated pagination cursors', async () => {
+		vi.stubGlobal('fetch', vi.fn()
+			.mockResolvedValueOnce(searchPage('endedListings', [listing('1', 0)], 3, 3, 'opaque-cursor'))
+			.mockResolvedValueOnce(searchPage('endedListings', [listing('2', 0)], 3, 3, 'opaque-cursor')));
+		expect(await getMyEbaySellingUnsold(locals)).toMatchObject({ status: 502 });
 	});
 
 	it('rejects unknown sold quantities and incomplete ended pages', async () => {
