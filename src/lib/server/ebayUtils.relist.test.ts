@@ -23,7 +23,7 @@ beforeEach(() => {
 	vi.stubGlobal(
 		'fetch',
 		vi.fn(async (_url: string, init: { headers: Record<string, string>; body: string }) => {
-			const name = init.headers['X-EBAY-API-CALL-NAME'];
+			const name = init.headers['X-EBAY-API-CALL-NAME'] ?? 'endListing';
 			calls.push({ name, body: init.body });
 
 			if (responses[name]) {
@@ -38,7 +38,9 @@ beforeEach(() => {
 					'<AddItemResponse><Ack>Success</Ack><ItemID>999</ItemID><StartTime>2026-01-01T00:00:00.000Z</StartTime></AddItemResponse>'
 				);
 			}
-			return new Response('<EndItemResponse><Ack>Success</Ack></EndItemResponse>');
+			return Response.json({ data: { endListing: {
+				__typename: 'EndListingSuccess', listing: { listingId: 'item-1' }, warnings: []
+			} } });
 		})
 	);
 });
@@ -118,7 +120,7 @@ describe('relist eBay failure details', () => {
 		expect(result.message).toContain('Choose a valid category.');
 		expect(result.message).toContain('Update shipping.');
 		expect(calls.map((call) => call.name)).toEqual(
-			operation === 'GetItem' ? ['GetItem'] : ['GetItem', 'EndItem', 'AddItem']
+			operation === 'GetItem' ? ['GetItem'] : ['GetItem', 'endListing', 'AddItem']
 		);
 	});
 
@@ -145,19 +147,20 @@ describe('relist eBay failure details', () => {
 		});
 	});
 
-	it('stops before creating a replacement when EndItem fails', async () => {
-		responses.EndItem = {
-			body: '<EndItemResponse><Ack>Failure</Ack><Errors><ErrorCode>42</ErrorCode><LongMessage>Cannot end listing.</LongMessage></Errors></EndItemResponse>'
-		};
+	it('stops before creating a replacement when endListing reports a validation error', async () => {
+		responses.endListing = { body: JSON.stringify({ data: { endListing: {
+			__typename: 'EndListingValidationError', errorCode: 'INVALID_LISTING',
+			violations: [{ violationCode: 'CANNOT_END' }]
+		} } }) };
 
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
 			status: 400,
-			message: expect.stringContaining('Cannot end listing.')
+			message: expect.stringContaining('INVALID_LISTING (CANNOT_END)')
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'EndItem']);
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
 	});
 
-	it('requires review when the EndItem request loses its response', async () => {
+	it('requires review when the endListing request loses its response', async () => {
 		const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
 		vi.mocked(fetch)
 			.mockImplementationOnce(defaultFetch)
@@ -171,10 +174,43 @@ describe('relist eBay failure details', () => {
 		expect(fetch).toHaveBeenCalledTimes(2);
 	});
 
-	it('accepts an EndItem warning before creating the replacement', async () => {
-		responses.EndItem = { body: '<EndItemResponse><Ack>Warning</Ack></EndItemResponse>' };
+	it('accepts an endListing warning before creating the replacement', async () => {
+		responses.endListing = { body: JSON.stringify({ data: { endListing: {
+			__typename: 'EndListingSuccess', listing: { listingId: 'item-1' }, warnings: [{ warningCode: 'WARNING' }]
+		} } }) };
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'EndItem', 'AddItem']);
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing', 'AddItem']);
+	});
+
+	it.each([
+		['HTTP failure', 503, 'unavailable'],
+		['GraphQL errors with partial success', 200, JSON.stringify({
+			errors: [{ message: 'execution failed' }],
+			data: { endListing: { __typename: 'EndListingSuccess', listing: { listingId: 'item-1' } } }
+		})],
+		['invalid JSON', 200, 'invalid JSON'],
+		['missing result', 200, JSON.stringify({ data: { endListing: null } })],
+		['unexpected listing', 200, JSON.stringify({ data: { endListing: {
+			__typename: 'EndListingSuccess', listing: { listingId: 'different' }
+		} } })],
+		['unknown result', 200, JSON.stringify({ data: { endListing: { __typename: 'OtherError' } } })]
+	])('requires review and does not add a replacement for %s', async (_label, status, body) => {
+		responses.endListing = { status, body };
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
+			status: 400, requiresManualReview: true
+		});
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+	});
+
+	it('sends the selected end reason and listing ID as GraphQL variables', async () => {
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });
+		const request = JSON.parse(calls.find((call) => call.name === 'endListing')!.body);
+		expect(request.query).toContain('endListing(input: $input)');
+		expect(request.variables.input).toEqual({ listingIdentifier: { listingId: 'item-1' }, endListingReason: 'NOT_AVAILABLE' });
+		expect(vi.mocked(fetch).mock.calls[1][1]?.headers).toMatchObject({
+			Authorization: 'Bearer token',
+			'Content-Type': 'application/json'
+		});
 	});
 
 	it('reports that the original ended when creating the replacement fails', async () => {
@@ -193,7 +229,7 @@ describe('relistEbayItemsWithPriceChange without discount options', () => {
 
 		expect(result).toMatchObject({ status: 200, data: { newItemId: '999', newPrice: 100 } });
 		expect(addItemPrice()).toBe(100);
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'EndItem', 'AddItem']);
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing', 'AddItem']);
 		expect(calls.find((call) => call.name === 'AddItem')?.body).toContain('<Title>Test item</Title>');
 	});
 

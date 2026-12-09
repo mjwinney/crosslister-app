@@ -565,7 +565,7 @@ export async function buildEbayAuthURL(state?: string): Promise<Result<string>> 
         client_id: EBAY_CLIENT_ID ?? '',
         redirect_uri: EBAY_RU_NAME ?? '',
         response_type: 'code',
-        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment https://api.ebay.com/oauth/api_scope/commerce.identity.readonly https://api.ebay.com/oauth/api_scope/sell.listing.read',
+        scope: 'https://api.ebay.com/oauth/api_scope/sell.inventory https://api.ebay.com/oauth/api_scope/sell.fulfillment https://api.ebay.com/oauth/api_scope/commerce.identity.readonly https://api.ebay.com/oauth/api_scope/sell.listing',
         prompt: 'login' // forces user to login each time for testing purposes
     });
     console.log('eBay OAuth requested scopes:', qsParams.get('scope'));
@@ -2306,73 +2306,64 @@ export async function addEbayItem(locals: App.Locals, xmlBody: any): Promise<{ s
     };
 }
 
-export async function delistEbayItem(locals: App.Locals, itemId: string): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
-    console.log(`ebayUtils: delistEbayItem called, ItemId: ${itemId}`);
+type DelistResult = { ok: true } | { ok: false; message: string; requiresManualReview?: true };
 
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'EndItem',
-    };
+export async function delistEbayItem(locals: App.Locals, itemId: string): Promise<DelistResult> {
+    if (!locals.ebayAccessToken) return { ok: false, message: 'eBay authorization is required' };
+    if (!itemId.trim()) return { ok: false, message: 'An eBay listing ID is required' };
+    if ((env.EBAY_API_ENDPOINT ?? '').includes('sandbox') && !env.EBAY_GRAPHQL_ENDPOINT) {
+        return { ok: false, message: 'Configure EBAY_GRAPHQL_ENDPOINT for eBay Sandbox' };
+    }
 
-    console.log('ebayUtils: delistEbayItem headers:', JSON.stringify(headers));
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <EndItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <ItemID>${itemId}</ItemID>
-        <EndingReason>Incorrect</EndingReason>
-    </EndItemRequest>`;
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            console.log(`ebayUtils: delistEbayItem data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            if (!jsonData.EndItemResponse?.Ack) {
-                console.log('No items found in the response.');
-                return {
-                    status: response.status,
-                    data: jsonData
-                };
-            }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`ebayUtils: delistEbayItem data: ${JSON.stringify(data)}`);
-            // console.log(`ebayUtils: delistEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: data
-            };
+    const query = `mutation EndListing($input: EndListingInput!) {
+        endListing(input: $input) {
+            __typename
+            ... on EndListingSuccess { listing { listingId } warnings { warningCode } }
+            ... on EndListingValidationError { errorCode violations { violationCode } }
         }
+    }`;
+    try {
+        const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${locals.ebayAccessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query, variables: { input: {
+                listingIdentifier: { listingId: itemId },
+                endListingReason: 'NOT_AVAILABLE'
+            } } })
+        });
+        if (!response.ok) {
+            console.error('eBay endListing request failed:', response.status);
+            return { ok: false, message: `eBay endListing returned HTTP ${response.status}`, requiresManualReview: true };
+        }
+        const body: unknown = await response.json();
+        if (!isRecord(body) || (Array.isArray(body.errors) && body.errors.length > 0) || !isRecord(body.data) || !isRecord(body.data.endListing)) {
+            const errors = isRecord(body) && Array.isArray(body.errors) ? body.errors.flatMap((entry: unknown) =>
+                isRecord(entry) && typeof entry.message === 'string' ? [entry.message] : []) : [];
+            console.error('eBay endListing returned GraphQL errors or an incomplete response:', errors);
+            return { ok: false, message: 'eBay endListing returned errors or an incomplete response', requiresManualReview: true };
+        }
+        const result = body.data.endListing;
+        if (result.__typename === 'EndListingValidationError') {
+            const code = typeof result.errorCode === 'string' ? result.errorCode : 'unknown';
+            const violations = Array.isArray(result.violations)
+                ? result.violations.flatMap((violation: unknown) =>
+                    isRecord(violation) && typeof violation.violationCode === 'string' ? [violation.violationCode] : [])
+                : [];
+            console.error('eBay endListing validation failed:', { code, violations });
+            return { ok: false, message: `eBay endListing validation failed: ${code}${violations.length ? ` (${violations.join(', ')})` : ''}` };
+        }
+        if (result.__typename !== 'EndListingSuccess' || !isRecord(result.listing) || result.listing.listingId !== itemId) {
+            console.error('eBay endListing returned an unconfirmed outcome');
+            return { ok: false, message: 'eBay endListing returned an unconfirmed outcome', requiresManualReview: true };
+        }
+        if (Array.isArray(result.warnings) && result.warnings.length) {
+            console.warn('eBay endListing returned warnings:', result.warnings.flatMap((warning: unknown) =>
+                isRecord(warning) && typeof warning.warningCode === 'string' ? [warning.warningCode] : []));
+        }
+        return { ok: true };
     } catch (error) {
-        console.error('Error delistEbayItem:', error);
-        return {
-            status: 500,
-            message: error instanceof Error ? error.message : String(error),
-            transportError: true
-        };
+        console.error('eBay endListing request failed:', error);
+        return { ok: false, message: 'eBay endListing request failed or returned invalid JSON', requiresManualReview: true };
     }
 }
 
@@ -2383,7 +2374,7 @@ export type RelistDiscountOptions = {
 };
 
 function describeRelistEbayFailure(
-    operation: 'GetItem' | 'AddItem' | 'EndItem',
+    operation: 'GetItem' | 'AddItem',
     result: { status: number; data: any } | { status: number; message: string; transportError?: true }
 ): string {
     if ('message' in result && result.transportError) {
@@ -2459,16 +2450,15 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
 
     const addItemRequest = buildAddItemXml(locals.ebayAccessToken as string, clonedItem);
     const delistResult = await delistEbayItem(locals, itemId);
-    const delistAck = 'data' in delistResult ? delistResult.data?.EndItemResponse?.Ack : undefined;
-    if (delistResult.status !== 200 || !['Success', 'Warning'].includes(delistAck)) {
-        if ('transportError' in delistResult && delistResult.transportError) {
+    if (!delistResult.ok) {
+        if (delistResult.requiresManualReview) {
             return {
                 status: 400,
-                message: `Whether listing ${itemId} was ended could not be confirmed. Check eBay before retrying. ${describeRelistEbayFailure('EndItem', delistResult)}`,
+                message: `Whether listing ${itemId} was ended could not be confirmed. Check eBay before retrying. ${delistResult.message}`,
                 requiresManualReview: true
             };
         }
-        return { status: 400, message: describeRelistEbayFailure('EndItem', delistResult) };
+        return { status: 400, message: delistResult.message };
     }
 
     const addItemResult = await addEbayItem(locals, addItemRequest);
