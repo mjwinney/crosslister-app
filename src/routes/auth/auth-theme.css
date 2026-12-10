@@ -279,5 +279,10 @@
 .auth-app[data-theme='light'] .item-row { box-shadow: 0 5px 14px rgba(15, 23, 42, 0.07); }
 .auth-app[data-theme='light'] .item-row:hover { box-shadow: inset 3px 0 #cbd5e1, 0 8px 20px rgba(15, 23, 42, 0.1); }
 .auth-app[data-theme='light'] .page-link { box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08); }
+.auth-app[data-theme='light'] .page-item.active .page-link {
+	color: #1e3a8a;
+	background: #dbeafe;
+	border-color: #93c5fd;
+}
 .auth-app[data-theme='light'] .page-link:hover,
 .auth-app[data-theme='light'] .page-link:focus-visible { box-shadow: 0 0 0 2px rgba(8, 145, 178, 0.12); }

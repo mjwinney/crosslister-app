@@ -132,6 +132,27 @@
 		opacity: 0.65;
 	}
 
+	:global(.auth-app[data-theme='light']) .search-cta,
+	:global(html[data-theme='light']) .search-cta {
+		background: #fff;
+		border: 1px solid #94a3b8;
+		box-shadow: none;
+		color: #1e293b;
+	}
+
+	:global(.auth-app[data-theme='light']) .search-cta:hover:not(:disabled),
+	:global(html[data-theme='light']) .search-cta:hover:not(:disabled) {
+		background: #e2e8f0;
+	}
+
+	:global(.auth-app[data-theme='light']) .search-cta:disabled,
+	:global(html[data-theme='light']) .search-cta:disabled {
+		background: #f1f5f9;
+		border-color: #cbd5e1;
+		color: #596b82;
+		opacity: 1;
+	}
+
 	.clear-btn {
 		position: absolute;
 		right: 8px;
