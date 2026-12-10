@@ -6,7 +6,7 @@ import {
     updateEbayMetadata
 } from '$lib/server/DatabaseUtils';
 import { refreshEbayToken, relistEbayItemsWithPriceChange } from '$lib/server/ebayUtils';
-import { validateRelistDiscount } from '$lib/relistDiscount';
+import { validateRelistDiscount, DEFAULT_DISCOUNT_PERCENT, DEFAULT_MAX_DISCOUNT_PERCENT } from '$lib/relistDiscount';
 import { getRelistAt } from '$lib/relistSchedule';
 import type { RequestHandler } from './$types';
 
@@ -68,7 +68,7 @@ export const GET: RequestHandler = async ({ request }) => {
                     break;
                 }
 
-                console.log(`relist-due: relisting item ${itemId} for user ${userId} (relistAt=${metadata.relistAt?.toString()}, attempts=${metadata.relistAttemptCount ?? 0})`);
+                console.log(`relist-due: relisting item ${itemId} for user ${userId} (relistAt=${metadata.relist?.at?.toString()}, attempts=${metadata.relist?.attemptCount ?? 0})`);
                 let result = 'unknown error';
                 let ok = false;
                 let requiresManualReview = false;
@@ -76,11 +76,11 @@ export const GET: RequestHandler = async ({ request }) => {
                 let currentItemId = itemId;
                 let listedAt: Date | undefined;
                 // Price anchors to persist after a successful discounted relist.
-                let discountUpdate: { relistDiscountBasePrice: number; relistDiscountLastPrice: number } | undefined;
+                let discountUpdate: { basePrice: number; lastPrice: number } | undefined;
 
-                const discountEnabled = metadata.relistDiscountEnabled === true;
-                const discountPercent = metadata.relistDiscountPercent;
-                const discountMaxPercent = metadata.relistDiscountMaxPercent;
+                const discountEnabled = metadata.relist?.discount?.enabled === true;
+                const discountPercent = metadata.relist?.discount?.percent ?? DEFAULT_DISCOUNT_PERCENT;
+                const discountMaxPercent = metadata.relist?.discount?.maxPercent ?? DEFAULT_MAX_DISCOUNT_PERCENT;
 
                 // Refuse unsafe discount settings, otherwise ask eBay to create the replacement listing.
                 if (!locals) {
@@ -97,8 +97,8 @@ export const GET: RequestHandler = async ({ request }) => {
                             discountEnabled
                                 ? {
                                       maxPercent: discountMaxPercent as number,
-                                      basePrice: metadata.relistDiscountBasePrice,
-                                      lastPrice: metadata.relistDiscountLastPrice
+                                      basePrice: metadata.relist?.discount?.basePrice ?? null,
+                                      lastPrice: metadata.relist?.discount?.lastPrice ?? null
                                   }
                                 : undefined
                         );
@@ -111,7 +111,7 @@ export const GET: RequestHandler = async ({ request }) => {
                             }
                             console.log(`relist-due: item ${itemId} relisted as ${newItemId}, idSwapped=${idSwapped}, newPrice=${newPrice}`);
                             if (discountEnabled && typeof basePrice === 'number' && typeof newPrice === 'number') {
-                                discountUpdate = { relistDiscountBasePrice: basePrice, relistDiscountLastPrice: newPrice };
+                                discountUpdate = { basePrice, lastPrice: newPrice };
                             }
                             if (idSwapped) {
                                 currentItemId = newItemId;
@@ -134,17 +134,19 @@ export const GET: RequestHandler = async ({ request }) => {
 
                 // Record every attempt; only successful relists advance the next due date and reset retries.
                 const updateStatus = await updateEbayMetadata(userId, currentItemId, {
-                    lastRelistAttemptAt: attemptTime,
-                    lastRelistResult: result,
-                    relistAttemptCount: ok ? 0 : (metadata.relistAttemptCount ?? 0) + 1,
-                    ...(requiresManualReview ? { relistEnabled: false } : {}),
-                    ...(ok
-                        ? {
-                              currentListedAt: listedAt ?? attemptTime,
-                              relistAt: getRelistAt(listedAt ?? attemptTime, attemptTime),
-                              ...discountUpdate
-                          }
-                        : {})
+                    relist: {
+                        lastAttemptAt: attemptTime,
+                        lastResult: result,
+                        attemptCount: ok ? 0 : (metadata.relist?.attemptCount ?? 0) + 1,
+                        ...(requiresManualReview ? { enabled: false } : {}),
+                        ...(ok
+                            ? {
+                                  at: getRelistAt(listedAt ?? attemptTime, attemptTime),
+                                  ...(discountUpdate ? { discount: discountUpdate } : {})
+                              }
+                            : {})
+                    },
+                    ...(ok ? { currentListedAt: listedAt ?? attemptTime } : {})
                 });
                 console.log(`relist-due: item ${itemId} metadata update status=${updateStatus}`);
 

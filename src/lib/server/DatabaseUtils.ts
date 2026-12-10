@@ -223,6 +223,21 @@ export async function updateActiveEbayItem(userId: string, itemId: string, updat
     return updateEbayMetadata(userId, itemId, updates, upsert);
 }
 
+export type RelistModel = {
+    enabled?: boolean,
+    at?: Date | string | null,
+    lastAttemptAt?: Date | string | null,
+    lastResult?: string | null,
+    attemptCount?: number | null,
+    discount?: {
+        enabled?: boolean,
+        percent?: number | null,
+        maxPercent?: number | null,
+        basePrice?: number | null,
+        lastPrice?: number | null
+    } | null
+}
+
 export type MetaDataModel = {
     itemId?: string,
     purchasePrice?: number,
@@ -246,35 +261,29 @@ export type MetaDataModel = {
     listingDescription?: string,
     originalListedAt?: Date | string | null,
     currentListedAt?: Date | string | null,
-    relistEnabled?: boolean,
-    relistAt?: Date | string | null,
-    lastRelistAttemptAt?: Date | string | null,
-    lastRelistResult?: string | null,
-    relistAttemptCount?: number | null,
-    relistDiscountEnabled?: boolean,
-    relistDiscountPercent?: number | null,
-    relistDiscountMaxPercent?: number | null,
-    relistDiscountBasePrice?: number | null,
-    relistDiscountLastPrice?: number | null
+    relist?: RelistModel
 }
 
 const listingKeys = ['title', 'pictureURL', 'listedTime'] as const;
 const soldKeys = ['soldPrice', 'soldTime', 'feePrice', 'shippingLabelCost', 'addFeeGeneral', 'finalShippingCost', 'transactionLedger'] as const;
 const metadataKeys = [
-    'purchasePrice', 'purchaseDate', 'purchaseLocation', 'storageLocation',
-    'currentListedAt', 'relistEnabled', 'relistAt', 'lastRelistAttemptAt',
-    'lastRelistResult', 'relistAttemptCount', 'relistDiscountEnabled',
-    'relistDiscountPercent', 'relistDiscountMaxPercent', 'relistDiscountBasePrice',
-    'relistDiscountLastPrice'
+    'purchasePrice', 'purchaseDate', 'purchaseLocation', 'storageLocation', 'currentListedAt'
 ] as const;
-const dateKeys = new Set(['listedTime', 'soldTime', 'currentListedAt', 'originalListedAt', 'relistAt', 'lastRelistAttemptAt']);
-const numberKeys = new Set(['purchasePrice', 'soldPrice', 'feePrice', 'shippingLabelCost', 'addFeeGeneral', 'finalShippingCost', 'relistAttemptCount', 'relistDiscountPercent', 'relistDiscountMaxPercent', 'relistDiscountBasePrice', 'relistDiscountLastPrice']);
-const booleanKeys = new Set(['relistEnabled', 'relistDiscountEnabled']);
+// Paths inside the relist sub-document that callers may write.
+const relistKeys = [
+    'enabled', 'at', 'lastAttemptAt', 'lastResult', 'attemptCount',
+    'discount.enabled', 'discount.percent', 'discount.maxPercent', 'discount.basePrice', 'discount.lastPrice'
+] as const;
+const dateKeys = new Set(['listedTime', 'soldTime', 'currentListedAt', 'originalListedAt', 'relist.at', 'relist.lastAttemptAt']);
+const numberKeys = new Set(['purchasePrice', 'soldPrice', 'feePrice', 'shippingLabelCost', 'addFeeGeneral', 'finalShippingCost', 'relist.attemptCount', 'relist.discount.percent', 'relist.discount.maxPercent', 'relist.discount.basePrice', 'relist.discount.lastPrice']);
+const booleanKeys = new Set(['relist.enabled', 'relist.discount.enabled']);
 const metadataDefaults = {
-    relistEnabled: false, relistAt: null, relistAttemptCount: 0,
-    relistDiscountEnabled: false, relistDiscountPercent: 5, relistDiscountMaxPercent: 20,
-    relistDiscountBasePrice: null, relistDiscountLastPrice: null
+    createdAt: new Date()
 };
+
+function getRelistValue(relist: RelistModel, path: string): unknown {
+    return path.split('.').reduce<any>((value, part) => value?.[part], relist);
+}
 
 function castEbayField(key: string, value: unknown): unknown {
     if (value == null) return value;
@@ -328,7 +337,38 @@ export async function updateEbayMetadata(userId: string, itemId: string, metaDat
         const fieldsToSet: Record<string, unknown> = {};
         for (const [keys, prefix] of [[listingKeys, 'listing.'], [soldKeys, 'sold.'], [metadataKeys, '']] as const) {
             for (const key of keys) {
-                if (metaDataModel[key] !== undefined) fieldsToSet[prefix + key] = castEbayField(key, metaDataModel[key]);
+                if (metaDataModel[key] !== undefined) {
+                    fieldsToSet[prefix + key] = castEbayField(key, metaDataModel[key]);
+                }
+            }
+        }
+        if (metaDataModel.relist) {
+            for (const path of relistKeys) {
+                const value = getRelistValue(metaDataModel.relist, path);
+                if (value !== undefined) {
+                    fieldsToSet[`relist.${path}`] = castEbayField(`relist.${path}`, value);
+                }
+            }
+        }
+
+        // If we're setting ANY relist fields and this is a new insert, ensure all relist fields have defaults
+        const hasRelistFields = Object.keys(fieldsToSet).some(key => key.startsWith('relist.'));
+        if (hasRelistFields && upsert && !existingRecord) {
+            // Add defaults for any relist fields we're not explicitly setting
+            const relistDefaults: Record<string, unknown> = {
+                'relist.enabled': false,
+                'relist.at': null,
+                'relist.attemptCount': 0,
+                'relist.discount.enabled': false,
+                'relist.discount.percent': 5,
+                'relist.discount.maxPercent': 20,
+                'relist.discount.basePrice': null,
+                'relist.discount.lastPrice': null
+            };
+            for (const [key, value] of Object.entries(relistDefaults)) {
+                if (!(key in fieldsToSet)) {
+                    fieldsToSet[key] = value;
+                }
             }
         }
 
@@ -350,17 +390,42 @@ export async function updateEbayMetadata(userId: string, itemId: string, metaDat
             );
         }
 
-        const insertDefaults: Record<string, unknown> = { createdAt: new Date(), ...metadataDefaults };
-        for (const key of Object.keys(fieldsToSet)) delete insertDefaults[key];
-        if (originalListedAtCandidate != null) {
-            insertDefaults.originalListedAt = castEbayField('originalListedAt', originalListedAtCandidate);
+        // Build update operations:
+        // - $set: contains the fields we're explicitly setting
+        // - $setOnInsert: contains defaults that only apply on insert
+        const updateOps: any = { $set: fieldsToSet };
+        
+        // On insert, ensure relist structure has defaults if we don't have relist fields
+        // If we already have relist fields, they have their defaults from above
+        if (upsert && !existingRecord && !hasRelistFields) {
+            // Only set relist in $setOnInsert if we don't have any relist fields in $set
+            updateOps.$setOnInsert = {
+                createdAt: new Date(),
+                relist: {
+                    enabled: false,
+                    at: null,
+                    attemptCount: 0,
+                    discount: {
+                        enabled: false,
+                        percent: 5,
+                        maxPercent: 20,
+                        basePrice: null,
+                        lastPrice: null
+                    }
+                }
+            };
+        } else {
+            // On update or when we have relist fields, just set createdAt
+            updateOps.$setOnInsert = { createdAt: new Date() };
         }
+        
+        if (originalListedAtCandidate != null) {
+            updateOps.$setOnInsert.originalListedAt = castEbayField('originalListedAt', originalListedAtCandidate);
+        }
+        
         const result = await items.findOneAndUpdate(
             { itemId, userId },
-            {
-                $set: fieldsToSet,
-                $setOnInsert: insertDefaults
-            },
+            updateOps,
             { returnDocument: 'after', upsert }
         );
 
@@ -379,13 +444,13 @@ export async function updateEbayMetadata(userId: string, itemId: string, metaDat
 
 export async function updateRelistSettings(userId: string, itemId: string, relistData: Partial<MetaDataModel>) : Promise<StatusCodes>
 {
-    if (relistData.relistAt != null && Number.isNaN(new Date(relistData.relistAt).getTime())) {
+    if (relistData.relist?.at != null && Number.isNaN(new Date(relistData.relist.at).getTime())) {
         return StatusCodes.BadRequest;
     }
 
     const settings: Partial<MetaDataModel> = { ...relistData };
-    if (relistData.relistEnabled === false) {
-        settings.relistAt = null;
+    if (relistData.relist?.enabled === false) {
+        settings.relist = { ...relistData.relist, at: null };
     }
 
     return updateEbayMetadata(userId, itemId, settings, true);
@@ -400,10 +465,12 @@ export async function markRelistSuccess(
 
     return updateEbayMetadata(userId, itemId, {
         currentListedAt: listedAt,
-        lastRelistAttemptAt: listedAt,
-        lastRelistResult: 'success',
-        relistAttemptCount: 0,
-        relistAt: getRelistAt(listedAt, listedAt)
+        relist: {
+            lastAttemptAt: listedAt,
+            lastResult: 'success',
+            attemptCount: 0,
+            at: getRelistAt(listedAt, listedAt)
+        }
     });
 }
 
@@ -414,12 +481,20 @@ export async function markRelistFailure(userId: string, itemId: string, reason: 
     }
 
     try {
+        // Ensure the document exists before recording the failure
+        const item = await EbayItemMetadata.findOne({ itemId, userId }).lean().exec();
+        if (!item) {
+            return StatusCodes.NotFound;
+        }
+
+        const updateOps = {
+            $set: { 'relist.lastAttemptAt': new Date(), 'relist.lastResult': reason },
+            $inc: { 'relist.attemptCount': 1 }
+        };
+
         const result = await EbayItemMetadata.updateOne(
             { itemId, userId },
-            {
-                $set: { lastRelistAttemptAt: new Date(), lastRelistResult: reason },
-                $inc: { relistAttemptCount: 1 }
-            }
+            updateOps
         ).exec();
         return result.matchedCount ? StatusCodes.OK : StatusCodes.NotFound;
     } catch (error) {
@@ -496,13 +571,13 @@ export async function getDueRelistGroupsByUser(
     const groups = await EbayItemMetadata.aggregate<{ _id: string; items: Array<Record<string, any>> }>([
         {
             $match: {
-                relistEnabled: true,
-                relistAt: { $ne: null, $lte: now },
+                'relist.enabled': true,
+                'relist.at': { $ne: null, $lte: now },
                 ...(excludeUserIds.length ? { userId: { $nin: excludeUserIds } } : {})
             }
         },
-        { $sort: { relistAt: 1 } },
-        { $group: { _id: '$userId', oldest: { $min: '$relistAt' }, items: { $push: '$$ROOT' } } },
+        { $sort: { 'relist.at': 1 } },
+        { $group: { _id: '$userId', oldest: { $min: '$relist.at' }, items: { $push: '$$ROOT' } } },
         { $sort: { oldest: 1 } },
         { $limit: userLimit },
         { $project: { items: { $slice: ['$items', itemsPerUser] } } }
@@ -517,18 +592,9 @@ export async function getDueRelistGroupsByUser(
             items: group.items.map((item) => ({
                 itemId: item.itemId,
                 metadata: {
-                    relistEnabled: item.relistEnabled,
-                    relistAt: item.relistAt,
+                    relist: item.relist ?? undefined,
                     originalListedAt: item.originalListedAt,
-                    currentListedAt: item.currentListedAt,
-                    lastRelistAttemptAt: item.lastRelistAttemptAt,
-                    lastRelistResult: item.lastRelistResult,
-                    relistAttemptCount: item.relistAttemptCount ?? undefined,
-                    relistDiscountEnabled: item.relistDiscountEnabled,
-                    relistDiscountPercent: item.relistDiscountPercent,
-                    relistDiscountMaxPercent: item.relistDiscountMaxPercent,
-                    relistDiscountBasePrice: item.relistDiscountBasePrice,
-                    relistDiscountLastPrice: item.relistDiscountLastPrice
+                    currentListedAt: item.currentListedAt
                 }
             }))
         }))
@@ -546,8 +612,8 @@ export async function getItemsDueForRelist(now: Date, limit = 50): Promise<{ ok:
     }
 
     const items = await EbayItemMetadata.find({
-        relistEnabled: true,
-        relistAt: { $ne: null, $lte: now }
+        'relist.enabled': true,
+        'relist.at': { $ne: null, $lte: now }
     })
     .limit(limit)
     .lean()
@@ -561,18 +627,9 @@ export async function getItemsDueForRelist(now: Date, limit = 50): Promise<{ ok:
             itemId: item.itemId,
             userId: item.userId,
             metadata: {
-                relistEnabled: item.relistEnabled,
-                relistAt: item.relistAt,
+                relist: item.relist ?? undefined,
                 originalListedAt: item.originalListedAt,
-                currentListedAt: item.currentListedAt,
-                lastRelistAttemptAt: item.lastRelistAttemptAt,
-                lastRelistResult: item.lastRelistResult,
-                relistAttemptCount: item.relistAttemptCount ?? undefined,
-                relistDiscountEnabled: item.relistDiscountEnabled,
-                relistDiscountPercent: item.relistDiscountPercent,
-                relistDiscountMaxPercent: item.relistDiscountMaxPercent,
-                relistDiscountBasePrice: item.relistDiscountBasePrice,
-                relistDiscountLastPrice: item.relistDiscountLastPrice
+                currentListedAt: item.currentListedAt
             }
         }))
     };
@@ -723,14 +780,7 @@ function mapEbayMetadata(metaData: Document): MetaDataModel {
             ? metaData.sold.transactionLedger : undefined,
         originalListedAt: metaData?.originalListedAt || undefined,
         currentListedAt: metaData?.currentListedAt || undefined,
-        relistEnabled: metaData.relistEnabled === undefined ? false : metaData.relistEnabled ?? undefined,
-        relistAt: metaData?.relistAt || undefined,
-        lastRelistResult: metaData?.lastRelistResult ?? undefined,
-        relistDiscountEnabled: metaData.relistDiscountEnabled === undefined ? false : metaData.relistDiscountEnabled ?? undefined,
-        relistDiscountPercent: metaData.relistDiscountPercent === undefined ? 5 : metaData.relistDiscountPercent ?? undefined,
-        relistDiscountMaxPercent: metaData.relistDiscountMaxPercent === undefined ? 20 : metaData.relistDiscountMaxPercent ?? undefined,
-        relistDiscountBasePrice: metaData?.relistDiscountBasePrice ?? undefined,
-        relistDiscountLastPrice: metaData?.relistDiscountLastPrice ?? undefined
+        relist: metaData.relist ?? undefined
     };
 }
 

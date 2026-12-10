@@ -45,27 +45,28 @@ async function load(itemId = 'item-1') {
 }
 
 const enabledDiscount = {
-	relistEnabled: true,
-	relistDiscountEnabled: true,
-	relistDiscountPercent: 5,
-	relistDiscountMaxPercent: 20
+	relist: { enabled: true, discount: { enabled: true, percent: 5, maxPercent: 20 } }
 };
+
+const withDiscount = (discount: Record<string, unknown>, relist: Record<string, unknown> = {}) => ({
+	relist: { ...enabledDiscount.relist, ...relist, discount: { ...enabledDiscount.relist.discount, ...discount } }
+});
 
 describe('updateItem', () => {
 	it('schedules from the stored listing start and preserves the schedule on later edits', async () => {
 		const active = await EbayActiveItems.findOne({ userId: USER, itemId: 'item-1' }).lean().exec();
 		const expected = getRelistAt(active!.StartTime);
 
-		const result = await callUpdateItem({ relistEnabled: true, relistAt: '2027-01-01T00:00:00.000Z' });
+		const result = await callUpdateItem({ relist: { enabled: true, at: '2027-01-01T00:00:00.000Z' } });
 		expect(result).toMatchObject({ success: true });
-		expect((await load())?.relistAt).toEqual(expected);
+		expect((await load())?.relist?.at).toEqual(expected);
 
-		await callUpdateItem({ relistEnabled: true, relistAt: '2028-01-01T00:00:00.000Z', purchasePrice: 12 });
-		expect(await load()).toMatchObject({ relistAt: expected, purchasePrice: 12 });
+		await callUpdateItem({ relist: { enabled: true, at: '2028-01-01T00:00:00.000Z' }, purchasePrice: 12 });
+		expect(await load()).toMatchObject({ relist: { at: expected }, purchasePrice: 12 });
 	});
 
 	it('rejects enabling without an active listing start time', async () => {
-		const result = await callUpdateItem({ relistEnabled: true }, { itemId: 'missing' });
+		const result = await callUpdateItem({ relist: { enabled: true } }, { itemId: 'missing' });
 		expect(result.status).toBe(400);
 		expect(await load('missing')).toBeNull();
 	});
@@ -134,79 +135,85 @@ describe('updateItem', () => {
 	});
 
 	it.each([
-		['discount equal to max', { relistDiscountPercent: 20, relistDiscountMaxPercent: 20 }],
-		['discount above max', { relistDiscountPercent: 20, relistDiscountMaxPercent: 10 }],
-		['decimal discount', { relistDiscountPercent: 2.5, relistDiscountMaxPercent: 20 }],
-		['max over 50', { relistDiscountPercent: 5, relistDiscountMaxPercent: 51 }],
-		['zero discount', { relistDiscountPercent: 0, relistDiscountMaxPercent: 20 }],
+		['discount equal to max', { percent: 20, maxPercent: 20 }],
+		['discount above max', { percent: 20, maxPercent: 10 }],
+		['decimal discount', { percent: 2.5, maxPercent: 20 }],
+		['max over 50', { percent: 5, maxPercent: 51 }],
+		['zero discount', { percent: 0, maxPercent: 20 }],
 		['missing values', {}]
 	])('rejects enabling the discount with %s', async (_name, values) => {
-		const result = await callUpdateItem({ relistEnabled: true, relistDiscountEnabled: true, ...values });
+		const result = await callUpdateItem({ relist: { enabled: true, discount: { enabled: true, ...values } } });
 
 		expect(result.status).toBe(400);
 		expect(await load()).toBeNull();
 	});
 
 	it('saves a valid discount and clears the price anchors when it is newly enabled', async () => {
-		await db.updateEbayMetadata(USER, 'item-1', { relistDiscountBasePrice: 99, relistDiscountLastPrice: 88 }, true);
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { discount: { basePrice: 99, lastPrice: 88 } } }, true);
 
-		const result = await callUpdateItem({ ...enabledDiscount, relistDiscountBasePrice: 77, relistDiscountLastPrice: 66 });
+		const result = await callUpdateItem(withDiscount({ basePrice: 77, lastPrice: 66 }));
 
 		expect(result).toMatchObject({ success: true });
 		expect(await load()).toMatchObject({
-			relistDiscountEnabled: true,
-			relistDiscountPercent: 5,
-			relistDiscountMaxPercent: 20,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
+			relist: {
+				discount: {
+					enabled: true,
+					percent: 5,
+					maxPercent: 20,
+					basePrice: null,
+					lastPrice: null
+				}
+			}
 		});
 	});
 
 	it('rejects changing the percentages while the discount is enabled', async () => {
 		await callUpdateItem(enabledDiscount);
 
-		const result = await callUpdateItem({ ...enabledDiscount, relistDiscountPercent: 8 });
+		const result = await callUpdateItem(withDiscount({ percent: 8 }));
 
 		expect(result.status).toBe(400);
-		expect(await load()).toMatchObject({ relistDiscountPercent: 5, relistDiscountMaxPercent: 20 });
+		expect(await load()).toMatchObject({ relist: { discount: { percent: 5, maxPercent: 20 } } });
 	});
 
 	it('does not let a stale client overwrite the price anchors set by the relist job', async () => {
 		await callUpdateItem(enabledDiscount);
-		await db.updateEbayMetadata(USER, 'item-1', { relistDiscountBasePrice: 100, relistDiscountLastPrice: 95 });
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { discount: { basePrice: 100, lastPrice: 95 } } });
 
 		// An unrelated edit (e.g. purchase price) sent with stale anchors from the page.
 		const result = await callUpdateItem({
-			...enabledDiscount,
-			purchasePrice: 12,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: 1
+			...withDiscount({ basePrice: null, lastPrice: 1 }),
+			purchasePrice: 12
 		});
 
 		expect(result).toMatchObject({ success: true });
-		expect(await load()).toMatchObject({ purchasePrice: 12, relistDiscountBasePrice: 100, relistDiscountLastPrice: 95 });
+		const doc = await load();
+		expect(doc?.purchasePrice).toBe(12);
+		expect(doc?.relist?.discount?.basePrice).toBe(100);
+		expect(doc?.relist?.discount?.lastPrice).toBe(95);
 	});
 
 	it('clears the price anchors when the discount is switched off and keeps the percentages', async () => {
 		await callUpdateItem(enabledDiscount);
-		await db.updateEbayMetadata(USER, 'item-1', { relistDiscountBasePrice: 100, relistDiscountLastPrice: 95 });
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { discount: { basePrice: 100, lastPrice: 95 } } });
 
-		const result = await callUpdateItem({ relistEnabled: true, relistDiscountEnabled: false });
+		const result = await callUpdateItem(withDiscount({ enabled: false }));
 
 		expect(result).toMatchObject({ success: true });
-		expect(await load()).toMatchObject({
-			relistDiscountEnabled: false,
-			relistDiscountPercent: 5,
-			relistDiscountMaxPercent: 20,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
-		});
+		const doc = await load();
+		expect(doc?.relist?.discount?.enabled).toBe(false);
+		expect(doc?.relist?.discount?.percent).toBe(5);
+		expect(doc?.relist?.discount?.maxPercent).toBe(20);
+		expect(doc?.relist?.discount?.basePrice).toBeNull();
+		expect(doc?.relist?.discount?.lastPrice).toBeNull();
 	});
 
 	it('allows changing the percentages while the discount is disabled', async () => {
-		await callUpdateItem({ relistEnabled: true, relistDiscountEnabled: false, relistDiscountPercent: 12, relistDiscountMaxPercent: 30 });
+		await callUpdateItem(withDiscount({ enabled: false, percent: 12, maxPercent: 30 }));
 
-		expect(await load()).toMatchObject({ relistDiscountPercent: 12, relistDiscountMaxPercent: 30 });
+		const doc = await load();
+		expect(doc?.relist?.discount?.percent).toBe(12);
+		expect(doc?.relist?.discount?.maxPercent).toBe(30);
 	});
 
 	it('returns 403 and changes nothing when the item belongs to another user', async () => {
@@ -215,13 +222,17 @@ describe('updateItem', () => {
 		const result = await callUpdateItem({ ...enabledDiscount }, { userId: 'intruder' });
 
 		expect(result.status).toBe(403);
-		expect(await load()).toMatchObject({ userId: 'owner', purchasePrice: 1, relistDiscountEnabled: false });
+		const doc = await load();
+		expect(doc?.userId).toBe('owner');
+		expect(doc?.purchasePrice).toBe(1);
+		expect(doc?.relist?.discount?.enabled).toBe(false);
 	});
 
 	it('clears relistAt when relisting is disabled', async () => {
-		await callUpdateItem({ relistEnabled: true, relistAt: '2026-12-01T00:00:00.000Z' });
-		await callUpdateItem({ relistEnabled: false, relistAt: '2026-12-01T00:00:00.000Z' });
+		await callUpdateItem({ relist: { enabled: true, at: '2026-12-01T00:00:00.000Z' } });
+		await callUpdateItem({ relist: { enabled: false, at: '2026-12-01T00:00:00.000Z' } });
 
-		expect((await load())?.relistAt).toBeNull();
+		const doc = await load();
+		expect(doc?.relist?.at).toBeNull();
 	});
 });

@@ -478,11 +478,11 @@ describe('embedded eBay data', () => {
 		expect(await database.getEbaySoldItemsForReport(userId, from, to)).toEqual({ ok: true, data: [] });
 	});
 
-	it('preserves relist defaults when reading legacy records without those fields', async () => {
+	it('returns no relist data for records without a relist sub-document', async () => {
 		await client.db().collection('ebayitemmetadatas').insertOne({ userId, itemId: 'item-1' });
 		expect(await database.getEbayMetadata(userId, 'item-1')).toMatchObject({
 			ok: true,
-			data: { relistEnabled: false, relistDiscountEnabled: false, relistDiscountPercent: 5, relistDiscountMaxPercent: 20 }
+			data: { relist: undefined }
 		});
 	});
 });

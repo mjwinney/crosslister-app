@@ -43,29 +43,29 @@ export const actions: Actions = {
         const { userId, itemId } = parsed;
         let metaData = parsed.metaData;
 
-        if (metaData.relistAt !== undefined && metaData.relistAt !== null && Number.isNaN(new Date(metaData.relistAt).getTime())) {
-            return fail(400, { message: 'relistAt must be a valid date string or null' });
+        const relistAtInput = metaData.relist?.at;
+        if (relistAtInput !== undefined && relistAtInput !== null && Number.isNaN(new Date(relistAtInput).getTime())) {
+            return fail(400, { message: 'relist.at must be a valid date string or null' });
         }
 
-        if (metaData.relistEnabled === false) {
-            metaData.relistAt = null;
+        if (metaData.relist?.enabled === false) {
+            metaData.relist.at = null;
         }
 
-        const existingRecord = await (await import('$lib/server/models/ebay-item-metadata')).EbayItemMetadata.findOne({ itemId }).select('userId relistEnabled relistAt relistDiscountEnabled relistDiscountPercent relistDiscountMaxPercent').lean().exec();
+        const existingRecord = await (await import('$lib/server/models/ebay-item-metadata')).EbayItemMetadata.findOne({ itemId }).select('userId relist.enabled relist.at relist.discount').lean().exec();
         if (existingRecord && existingRecord.userId !== userId) {
             return fail(403, { message: 'You do not own this eBay item' });
         }
 
-        if (metaData.relistEnabled === true && !existingRecord?.relistEnabled) {
+        if (metaData.relist?.enabled === true && !existingRecord?.relist?.enabled) {
             const startTime = await getEbayListingStart(userId, itemId);
             if (!startTime || Number.isNaN(startTime.getTime())) {
                 return fail(400, { message: 'A valid eBay listing start time is required to enable relisting' });
             }
-            metaData.relistAt = getRelistAt(startTime);
-        } else if (existingRecord?.relistEnabled && metaData.relistEnabled !== false) {
-            delete metaData.relistAt;
+            metaData.relist.at = getRelistAt(startTime);
+        } else if (existingRecord?.relist?.enabled && metaData.relist?.enabled !== false && metaData.relist) {
+            delete metaData.relist.at;
         }
-
         const discountUpdate = prepareRelistDiscountUpdate(metaData, existingRecord);
         if (!discountUpdate.ok) {
             return fail(400, { message: discountUpdate.message });
@@ -81,7 +81,7 @@ export const actions: Actions = {
         }
 
         console.log('eBay API request successful, success');
-        return { success: true, message: 'Operation complete!', relistAt: metaData.relistAt ?? (metaData.relistEnabled === false ? null : existingRecord?.relistAt ?? null) };
+        return { success: true, message: 'Operation complete!', relist: { at: metaData.relist?.at ?? (metaData.relist?.enabled === false ? null : existingRecord?.relist?.at ?? null) } };
     },
 
     searchKeywords: async ({ request, locals }) => {

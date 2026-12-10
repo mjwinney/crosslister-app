@@ -51,8 +51,8 @@ function callCron(authorization?: string) {
 
 const authorized = 'Bearer test-cron-secret';
 
-async function seed(itemId: string, fields: Record<string, unknown> = {}) {
-	await db.updateEbayMetadata(USER, itemId, { relistEnabled: true, relistAt: due, ...fields }, true);
+async function seed(itemId: string, discount: Record<string, unknown> = {}) {
+	await db.updateEbayMetadata(USER, itemId, { relist: { enabled: true, at: due, ...(Object.keys(discount).length ? { discount } : {}) } }, true);
 }
 
 async function load(itemId: string) {
@@ -73,32 +73,36 @@ describe('relist-due authorization', () => {
 
 describe('relist-due without a discount', () => {
 	it('processes a due item without requiring a schedule marker', async () => {
-		await db.updateEbayMetadata(USER, 'legacy', { relistEnabled: true, relistAt: due }, true);
+		await db.updateEbayMetadata(USER, 'legacy', { relist: { enabled: true, at: due } }, true);
 
 		expect(await (await callCron(authorized)).json()).toEqual({ processed: 1, succeeded: 1, failed: 0 });
 		expect(relistMock).toHaveBeenCalled();
 	});
 
 	it('relists at an unchanged price and leaves the discount fields alone', async () => {
-		await seed('item-1', { relistDiscountEnabled: false, relistDiscountPercent: 12, relistDiscountMaxPercent: 30 });
+		await seed('item-1', { enabled: false, percent: 12, maxPercent: 30 });
 
 		const body = await (await callCron(authorized)).json();
 
 		expect(body).toEqual({ processed: 1, succeeded: 1, failed: 0 });
 		expect(relistMock).toHaveBeenCalledWith(expect.anything(), 'item-1', 0, undefined);
 		expect(await load('item-1-relisted')).toMatchObject({
-			relistDiscountEnabled: false,
-			relistDiscountPercent: 12,
-			relistDiscountMaxPercent: 30,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
+			relist: {
+				discount: {
+					enabled: false,
+					percent: 12,
+					maxPercent: 30,
+					basePrice: null,
+					lastPrice: null
+				}
+			}
 		});
 	});
 });
 
 describe('relist-due with a discount', () => {
 	it('passes the discount settings and saves the base and last prices on success', async () => {
-		await seed('item-1', { relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20 });
+		await seed('item-1', { enabled: true, percent: 5, maxPercent: 20 });
 
 		const body = await (await callCron(authorized)).json();
 
@@ -111,12 +115,16 @@ describe('relist-due with a discount', () => {
 
 		const saved = await load('item-1-relisted');
 		expect(saved).toMatchObject({
-			lastRelistResult: 'success',
-			relistAttemptCount: 0,
-			relistDiscountBasePrice: 100,
-			relistDiscountLastPrice: 95
+			relist: {
+				lastResult: 'success',
+				attemptCount: 0,
+				discount: {
+					basePrice: 100,
+					lastPrice: 95
+				}
+			}
 		});
-		expect(saved!.relistAt).toEqual(getRelistAt(saved!.currentListedAt!, saved!.lastRelistAttemptAt!));
+		expect(saved!.relist!.at).toEqual(getRelistAt(saved!.currentListedAt!, saved!.relist!.lastAttemptAt!));
 	});
 
 	it('uses the replacement listing start time returned by eBay', async () => {
@@ -131,17 +139,19 @@ describe('relist-due with a discount', () => {
 
 		expect(await load('item-1-relisted')).toMatchObject({
 			currentListedAt: startTime,
-			relistAt: getRelistAt(startTime)
+			relist: {
+				at: getRelistAt(startTime)
+			}
 		});
 	});
 
 	it('passes the stored base and last prices on later relists', async () => {
 		await seed('item-1', {
-			relistDiscountEnabled: true,
-			relistDiscountPercent: 5,
-			relistDiscountMaxPercent: 20,
-			relistDiscountBasePrice: 100,
-			relistDiscountLastPrice: 95
+			enabled: true,
+			percent: 5,
+			maxPercent: 20,
+			basePrice: 100,
+			lastPrice: 95
 		});
 
 		await callCron(authorized);
@@ -154,7 +164,7 @@ describe('relist-due with a discount', () => {
 	});
 
 	it('skips the relist when the stored discount settings are invalid', async () => {
-		await seed('item-1', { relistDiscountEnabled: true, relistDiscountPercent: 30, relistDiscountMaxPercent: 20 });
+		await seed('item-1', { enabled: true, percent: 30, maxPercent: 20 });
 
 		const body = await (await callCron(authorized)).json();
 
@@ -162,22 +172,26 @@ describe('relist-due with a discount', () => {
 		expect(relistMock).not.toHaveBeenCalled();
 		const saved = await load('item-1');
 		expect(saved).toMatchObject({
-			lastRelistResult: 'invalid relist discount settings',
-			relistAttemptCount: 1,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
+			relist: {
+				lastResult: 'invalid relist discount settings',
+				attemptCount: 1,
+				discount: {
+					basePrice: null,
+					lastPrice: null
+				},
+				at: due
+			}
 		});
-		expect(saved!.relistAt).toEqual(due);
 	});
 
 	it('keeps the price anchors and the due date when the relist fails', async () => {
 		relistMock.mockResolvedValue({ status: 400, message: 'AddItem failed (HTTP 200): {"Errors":{"ErrorCode":123,"LongMessage":"Choose a valid category."}}' });
 		await seed('item-1', {
-			relistDiscountEnabled: true,
-			relistDiscountPercent: 5,
-			relistDiscountMaxPercent: 20,
-			relistDiscountBasePrice: 100,
-			relistDiscountLastPrice: 95
+			enabled: true,
+			percent: 5,
+			maxPercent: 20,
+			basePrice: 100,
+			lastPrice: 95
 		});
 
 		const body = await (await callCron(authorized)).json();
@@ -185,12 +199,16 @@ describe('relist-due with a discount', () => {
 		expect(body).toEqual({ processed: 1, succeeded: 0, failed: 1 });
 		const saved = await load('item-1');
 		expect(saved).toMatchObject({
-			lastRelistResult: 'failed: AddItem failed (HTTP 200): {"Errors":{"ErrorCode":123,"LongMessage":"Choose a valid category."}}',
-			relistAttemptCount: 1,
-			relistDiscountBasePrice: 100,
-			relistDiscountLastPrice: 95
+			relist: {
+				lastResult: 'failed: AddItem failed (HTTP 200): {"Errors":{"ErrorCode":123,"LongMessage":"Choose a valid category."}}',
+				attemptCount: 1,
+				discount: {
+					basePrice: 100,
+					lastPrice: 95
+				},
+				at: due
+			}
 		});
-		expect(saved!.relistAt).toEqual(due);
 	});
 
 	it('disables automatic relisting when a replacement is not confirmed after ending the original', async () => {
@@ -204,24 +222,30 @@ describe('relist-due with a discount', () => {
 		expect(await (await callCron(authorized)).json()).toEqual({ processed: 1, succeeded: 0, failed: 1 });
 		const saved = await load('item-1');
 		expect(saved).toMatchObject({
-			relistEnabled: false,
-			lastRelistResult: expect.stringContaining('replacement was not confirmed'),
-			relistAttemptCount: 1
+			relist: {
+				enabled: false,
+				lastResult: expect.stringContaining('replacement was not confirmed'),
+				attemptCount: 1
+			}
 		});
 		expect(await (await callCron(authorized)).json()).toEqual({ processed: 0, succeeded: 0, failed: 0 });
 	});
 
 	it('records a thrown error as a failure without touching the price anchors', async () => {
 		relistMock.mockRejectedValue(new Error('network down'));
-		await seed('item-1', { relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20 });
+		await seed('item-1', { enabled: true, percent: 5, maxPercent: 20 });
 
 		const body = await (await callCron(authorized)).json();
 
 		expect(body).toEqual({ processed: 1, succeeded: 0, failed: 1 });
 		expect(await load('item-1')).toMatchObject({
-			lastRelistResult: 'error: network down',
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
+			relist: {
+				lastResult: 'error: network down',
+				discount: {
+					basePrice: null,
+					lastPrice: null
+				}
+			}
 		});
 	});
 
@@ -229,7 +253,7 @@ describe('relist-due with a discount', () => {
 		await db.updateEbayMetadata(
 			USER,
 			'item-1',
-			{ relistEnabled: true, relistAt: new Date(Date.now() + DAY_MS), relistDiscountEnabled: true },
+			{ relist: { enabled: true, at: new Date(Date.now() + DAY_MS), discount: { enabled: true } } },
 			true
 		);
 

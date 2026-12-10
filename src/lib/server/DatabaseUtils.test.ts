@@ -9,12 +9,10 @@ const { EbayItemMetadata } = await import('./models/ebay-item-metadata');
 const USER = 'user-1';
 
 const discountFields = {
-	relistEnabled: true,
-	relistDiscountEnabled: true,
-	relistDiscountPercent: 10,
-	relistDiscountMaxPercent: 15,
-	relistDiscountBasePrice: 100,
-	relistDiscountLastPrice: 90
+	relist: {
+		enabled: true,
+		discount: { enabled: true, percent: 10, maxPercent: 15, basePrice: 100, lastPrice: 90 }
+	}
 };
 
 afterEach(clearTestMongo);
@@ -25,25 +23,37 @@ async function load(itemId: string, userId = USER) {
 }
 
 describe('updateEbayMetadata', () => {
-	it('upserts a record and persists the discount fields', async () => {
+	it('upserts a record and persists the discount fields in nested structure', async () => {
 		const status = await db.updateEbayMetadata(USER, 'item-1', discountFields, true);
 		expect(status).toBe(db.StatusCodes.OK);
 
 		const saved = await load('item-1');
-		expect(saved).toMatchObject(discountFields);
+		// Verify data is written to new nested structure
+		expect(saved?.relist?.enabled).toBe(true);
+		expect(saved?.relist?.discount?.enabled).toBe(true);
+		expect(saved?.relist?.discount?.percent).toBe(10);
+		expect(saved?.relist?.discount?.maxPercent).toBe(15);
+		expect(saved?.relist?.discount?.basePrice).toBe(100);
+		expect(saved?.relist?.discount?.lastPrice).toBe(90);
+
+		// Verify mapped result returns correct format
+		const result = await db.getEbayMetadata(USER, 'item-1');
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.data).toMatchObject(discountFields);
+		}
 	});
 
 	it('applies the schema defaults for the discount fields', async () => {
 		await db.updateEbayMetadata(USER, 'item-1', { purchasePrice: 5 }, true);
 
 		const saved = await load('item-1');
-		expect(saved).toMatchObject({
-			relistDiscountEnabled: false,
-			relistDiscountPercent: 5,
-			relistDiscountMaxPercent: 20,
-			relistDiscountBasePrice: null,
-			relistDiscountLastPrice: null
-		});
+		// Verify nested structure has defaults
+		expect(saved?.relist?.discount?.enabled).toBe(false);
+		expect(saved?.relist?.discount?.percent).toBe(5);
+		expect(saved?.relist?.discount?.maxPercent).toBe(20);
+		expect(saved?.relist?.discount?.basePrice).toBeNull();
+		expect(saved?.relist?.discount?.lastPrice).toBeNull();
 	});
 
 	it('does not create a record when upsert is false', async () => {
@@ -54,12 +64,12 @@ describe('updateEbayMetadata', () => {
 
 	it('clears the base and last prices when null is saved', async () => {
 		await db.updateEbayMetadata(USER, 'item-1', discountFields, true);
-		await db.updateEbayMetadata(USER, 'item-1', { relistDiscountBasePrice: null, relistDiscountLastPrice: null });
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { discount: { basePrice: null, lastPrice: null } } });
 
 		const saved = await load('item-1');
-		expect(saved?.relistDiscountBasePrice).toBeNull();
-		expect(saved?.relistDiscountLastPrice).toBeNull();
-		expect(saved?.relistDiscountPercent).toBe(10);
+		expect(saved?.relist?.discount?.basePrice).toBeNull();
+		expect(saved?.relist?.discount?.lastPrice).toBeNull();
+		expect(saved?.relist?.discount?.percent).toBe(10);
 	});
 
 	it('leaves other users records alone', async () => {
@@ -105,7 +115,7 @@ describe('relist reads', () => {
 	const now = new Date('2026-06-01T00:00:00.000Z');
 
 	async function seedDue() {
-		await db.updateEbayMetadata(USER, 'item-1', { ...discountFields, relistAt: due }, true);
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { ...discountFields.relist, at: due } }, true);
 	}
 
 	it('getDueRelistGroupsByUser returns the discount fields', async () => {
@@ -120,8 +130,8 @@ describe('relist reads', () => {
 	});
 
 	it('getDueRelistGroupsByUser skips items that are not due or not enabled', async () => {
-		await db.updateEbayMetadata(USER, 'future', { relistEnabled: true, relistAt: new Date('2027-01-01T00:00:00.000Z') }, true);
-		await db.updateEbayMetadata(USER, 'off', { relistEnabled: false, relistAt: due }, true);
+		await db.updateEbayMetadata(USER, 'future', { relist: { enabled: true, at: new Date('2027-01-01T00:00:00.000Z') } }, true);
+		await db.updateEbayMetadata(USER, 'off', { relist: { enabled: false, at: due } }, true);
 
 		const result = await db.getDueRelistGroupsByUser(now, 10, 10);
 		expect(result.ok && result.data).toEqual([]);
@@ -146,11 +156,11 @@ describe('relist reads', () => {
 	});
 
 	it('getEbayMetadata returns the latest relist failure for the owning user', async () => {
-		await db.updateEbayMetadata(USER, 'item-1', { relistEnabled: true, lastRelistResult: 'failed: eBay rejected listing' }, true);
-		await db.updateEbayMetadata('user-2', 'item-1', { lastRelistResult: 'success' }, true);
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { enabled: true, lastResult: 'failed: eBay rejected listing' } }, true);
+		await db.updateEbayMetadata('user-2', 'item-1', { relist: { lastResult: 'success' } }, true);
 
 		const result = await db.getEbayMetadata(USER, 'item-1');
-		expect(result).toMatchObject({ ok: true, data: { lastRelistResult: 'failed: eBay rejected listing' } });
+		expect(result).toMatchObject({ ok: true, data: { relist: { lastResult: 'failed: eBay rejected listing' } } });
 	});
 });
 
@@ -164,37 +174,59 @@ describe('replaceEbayItemId', () => {
 
 		expect(await load('old-id')).toBeNull();
 		const moved = await load('new-id');
-		expect(moved).toMatchObject({ ...discountFields, purchasePrice: 12 });
+		// Verify nested structure
+		expect(moved?.relist?.enabled).toBe(true);
+		expect(moved?.relist?.discount?.enabled).toBe(true);
+		expect(moved?.purchasePrice).toBe(12);
 		expect(moved?.currentListedAt).toEqual(listedAt);
+
+		// Verify mapped result includes all fields
+		const result = await db.getEbayMetadata(USER, 'new-id');
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.data).toMatchObject({ ...discountFields, purchasePrice: 12 });
+		}
 	});
 });
 
 describe('markRelistSuccess / markRelistFailure', () => {
 	it('markRelistSuccess schedules the next relist and resets the attempt count', async () => {
-		await db.updateEbayMetadata(USER, 'item-1', { relistEnabled: true, relistAttemptCount: 3 }, true);
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { enabled: true, attemptCount: 3 } }, true);
 		const listedAt = new Date('2026-04-01T00:00:00.000Z');
 
 		const status = await db.markRelistSuccess(USER, 'item-1', { listedAt });
 		expect(status).toBe(db.StatusCodes.OK);
 
 		const saved = await load('item-1');
-		expect(saved?.relistAttemptCount).toBe(0);
-		expect(saved?.lastRelistResult).toBe('success');
-		expect(saved?.relistAt).toEqual(new Date('2026-04-29T00:00:00.000Z'));
+		expect(saved?.relist?.attemptCount).toBe(0);
+		expect(saved?.relist?.lastResult).toBe('success');
+		expect(saved?.relist?.at).toEqual(new Date('2026-04-29T00:00:00.000Z'));
 	});
 
 	it('markRelistFailure increments the attempt count and records the reason', async () => {
-		await db.updateEbayMetadata(USER, 'item-1', { relistEnabled: true }, true);
+		await db.updateEbayMetadata(USER, 'item-1', { relist: { enabled: true } }, true);
 
 		await db.markRelistFailure(USER, 'item-1', 'boom');
 		await db.markRelistFailure(USER, 'item-1', 'boom again');
 
 		const saved = await load('item-1');
-		expect(saved?.relistAttemptCount).toBe(2);
-		expect(saved?.lastRelistResult).toBe('boom again');
+		expect(saved?.relist?.attemptCount).toBe(2);
+		expect(saved?.relist?.lastResult).toBe('boom again');
 	});
 
 	it('markRelistFailure reports a missing record', async () => {
 		expect(await db.markRelistFailure(USER, 'missing', 'boom')).toBe(db.StatusCodes.NotFound);
+	});
+});
+
+describe('relist storage', () => {
+	it('writes relist fields to nested structure', async () => {
+		const status = await db.updateEbayMetadata(USER, 'item-new', discountFields, true);
+		expect(status).toBe(db.StatusCodes.OK);
+
+		const saved = await load('item-new');
+		expect(saved?.relist?.enabled).toBe(true);
+		expect(saved?.relist?.discount?.enabled).toBe(true);
+		expect(saved?.relist?.discount?.percent).toBe(10);
 	});
 });

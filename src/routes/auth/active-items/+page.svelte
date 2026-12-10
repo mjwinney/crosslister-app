@@ -267,7 +267,7 @@
 				? result.data.message
 				: 'Failed to save item settings');
 		}
-		const relistAt = result.data.relistAt;
+		const relistAt = (result.data.relist as { at?: unknown } | undefined)?.at;
 		if (relistAt !== null && !(relistAt instanceof Date) && typeof relistAt !== 'string') {
 			throw new Error('Failed to save item settings');
 		}
@@ -279,21 +279,27 @@
 
 	async function handleRelistToggle(item: any, checked: boolean, checkbox: HTMLInputElement) {
 		const itemId = String(item.itemId);
-		checkbox.checked = !!item.metadata?.relistEnabled;
+		checkbox.checked = !!item.metadata?.relist?.enabled;
 		relistSaving[itemId] = true;
 		delete relistErrors[itemId];
 		try {
 			const updatedMetaData: MetaDataModel = {
 				...item.metadata,
-				relistEnabled: checked,
-				...(!checked ? { relistAt: null } : {}),
-				...(checked ? {} : {
-					relistDiscountEnabled: false,
-					relistDiscountBasePrice: null,
-					relistDiscountLastPrice: null
-				})
+				relist: {
+					...item.metadata?.relist,
+					enabled: checked,
+					...(!checked ? { at: null } : {}),
+					...(checked ? {} : {
+						discount: {
+							...item.metadata?.relist?.discount,
+							enabled: false,
+							basePrice: null,
+							lastPrice: null
+						}
+					})
+				}
 			};
-			updatedMetaData.relistAt = await postMetaData(itemId, updatedMetaData);
+			updatedMetaData.relist!.at = await postMetaData(itemId, updatedMetaData);
 			item.metadata = updatedMetaData;
 		} catch (error) {
 			console.error('Failed to save relist setting:', error);
@@ -308,11 +314,11 @@
 	let discountErrors = $state<Record<string, RelistDiscountFieldErrors>>({});
 
 	function discountPercentText(item: any): string {
-		return discountDrafts[item.itemId]?.percent ?? String(item.metadata?.relistDiscountPercent ?? DEFAULT_DISCOUNT_PERCENT);
+		return discountDrafts[item.itemId]?.percent ?? String(item.metadata?.relist?.discount?.percent ?? DEFAULT_DISCOUNT_PERCENT);
 	}
 
 	function discountMaxText(item: any): string {
-		return discountDrafts[item.itemId]?.max ?? String(item.metadata?.relistDiscountMaxPercent ?? DEFAULT_MAX_DISCOUNT_PERCENT);
+		return discountDrafts[item.itemId]?.max ?? String(item.metadata?.relist?.discount?.maxPercent ?? DEFAULT_MAX_DISCOUNT_PERCENT);
 	}
 
 	function handleDiscountInput(item: any, field: 'percent' | 'max', event: Event & { currentTarget: HTMLInputElement }) {
@@ -342,7 +348,7 @@
 
 	async function handleDiscountToggle(item: any, checked: boolean, checkbox: HTMLInputElement) {
 		const itemId = String(item.itemId);
-		checkbox.checked = !!item.metadata?.relistDiscountEnabled;
+		checkbox.checked = !!item.metadata?.relist?.discount?.enabled;
 		const percentText = discountPercentText(item);
 		const maxText = discountMaxText(item);
 		const percent = percentText === '' ? NaN : Number(percentText);
@@ -363,16 +369,20 @@
 		try {
 			const updatedMetaData: MetaDataModel = {
 				...item.metadata,
-				...(checked
-					? { relistEnabled: true }
-					: {}),
-				relistDiscountEnabled: checked,
-				relistDiscountPercent: checked ? percent : item.metadata?.relistDiscountPercent,
-				relistDiscountMaxPercent: checked ? max : item.metadata?.relistDiscountMaxPercent,
-				// A fresh enable recaptures the price anchors at the next relist.
-				...(checked ? { relistDiscountBasePrice: null, relistDiscountLastPrice: null } : {})
+				relist: {
+					...item.metadata?.relist,
+					...(checked ? { enabled: true } : {}),
+					discount: {
+						...item.metadata?.relist?.discount,
+						enabled: checked,
+						percent: checked ? percent : item.metadata?.relist?.discount?.percent,
+						maxPercent: checked ? max : item.metadata?.relist?.discount?.maxPercent,
+						// A fresh enable recaptures the price anchors at the next relist.
+						...(checked ? { basePrice: null, lastPrice: null } : {})
+					}
+				}
 			};
-			updatedMetaData.relistAt = await postMetaData(itemId, updatedMetaData);
+			updatedMetaData.relist!.at = await postMetaData(itemId, updatedMetaData);
 			item.metadata = updatedMetaData;
 		} catch (error) {
 			console.error('Failed to save relist discount setting:', error);
@@ -632,11 +642,11 @@
 						<p class="auth-positive text-sm m-0 price-line">
 							${formatCurrency(item.price)}
 							<RelistBadge
-								enabled={!!item.metadata?.relistEnabled}
-								daysRemaining={relistDaysRemaining(item.metadata?.relistAt, relistClock)}
-								lastRelistResult={item.metadata?.lastRelistResult}
+								enabled={!!item.metadata?.relist?.enabled}
+								daysRemaining={relistDaysRemaining(item.metadata?.relist?.at, relistClock)}
+								lastRelistResult={item.metadata?.relist?.lastResult}
 							/>
-							{#if item.metadata?.relistDiscountEnabled}
+							{#if item.metadata?.relist?.discount?.enabled}
 								<img src="/relist-discount-30.svg" class="relist-badge" alt="Relists with discount every 30 days" title="Relists with discount every 30 days" />
 							{/if}
 						</p>
@@ -688,7 +698,7 @@
 												<label class="flex items-center gap-2 m-0">
 													<input
 														type="checkbox"
-														checked={!!item.metadata?.relistEnabled}
+														checked={!!item.metadata?.relist?.enabled}
 														disabled={!!relistSaving[item.itemId]}
 														onchange={(event) => handleRelistToggle(item, event.currentTarget.checked, event.currentTarget)}
 													/>
@@ -699,7 +709,7 @@
 												<label class="flex items-center gap-2 m-0">
 													<input
 														type="checkbox"
-														checked={!!item.metadata?.relistDiscountEnabled}
+														checked={!!item.metadata?.relist?.discount?.enabled}
 														disabled={!!relistSaving[item.itemId]}
 														onchange={(event) => handleDiscountToggle(item, event.currentTarget.checked, event.currentTarget)}
 													/>
@@ -718,7 +728,7 @@
 															class="auth-field"
 															aria-label="Discount percent, maximum {MAX_DISCOUNT_PERCENT}"
 															value={discountPercentText(item)}
-															disabled={!!item.metadata?.relistDiscountEnabled}
+															disabled={!!item.metadata?.relist?.discount?.enabled}
 															oninput={(event) => handleDiscountInput(item, 'percent', event)}
 															onblur={() => handleDiscountBlur(item, 'percent')}
 														/>
@@ -735,7 +745,7 @@
 															class="auth-field"
 															aria-label="Maximum discount percent, maximum {MAX_DISCOUNT_PERCENT}"
 															value={discountMaxText(item)}
-															disabled={!!item.metadata?.relistDiscountEnabled}
+															disabled={!!item.metadata?.relist?.discount?.enabled}
 															oninput={(event) => handleDiscountInput(item, 'max', event)}
 															onblur={() => handleDiscountBlur(item, 'max')}
 														/>

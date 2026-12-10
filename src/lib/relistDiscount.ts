@@ -49,47 +49,55 @@ export function nextDiscountPrice(current: number, base: number, discount: numbe
 }
 
 export type RelistDiscountSettings = {
-	relistDiscountEnabled?: boolean;
-	relistDiscountPercent?: number | null;
-	relistDiscountMaxPercent?: number | null;
-	relistDiscountBasePrice?: number | null;
-	relistDiscountLastPrice?: number | null;
+	enabled?: boolean;
+	percent?: number | null;
+	maxPercent?: number | null;
+	basePrice?: number | null;
+	lastPrice?: number | null;
 };
+
+export type RelistDiscountContainer = { relist?: { discount?: RelistDiscountSettings | null } | null };
 
 export type RelistDiscountUpdateResult<T> = { ok: true; data: T } | { ok: false; message: string };
 
 // The base and last prices are owned by the relist job, so the client can never set them; they are only cleared when the discount is switched on or off.
-export function prepareRelistDiscountUpdate<T extends RelistDiscountSettings>(
+export function prepareRelistDiscountUpdate<T extends RelistDiscountContainer>(
 	incoming: T,
-	existing?: RelistDiscountSettings | null
+	existing?: RelistDiscountContainer | null
 ): RelistDiscountUpdateResult<T> {
-	const data: T = { ...incoming };
-	delete data.relistDiscountBasePrice;
-	delete data.relistDiscountLastPrice;
+	const incomingDiscount = incoming.relist?.discount;
+	if (!incomingDiscount) {
+		return { ok: true, data: incoming };
+	}
 
-	const wasEnabled = existing?.relistDiscountEnabled === true;
+	const discount: RelistDiscountSettings = { ...incomingDiscount };
+	delete discount.basePrice;
+	delete discount.lastPrice;
 
-	if (incoming.relistDiscountEnabled === true) {
-		const errors = getRelistDiscountFieldErrors(incoming.relistDiscountPercent, incoming.relistDiscountMaxPercent);
+	const existingDiscount = existing?.relist?.discount;
+	const wasEnabled = existingDiscount?.enabled === true;
+
+	if (discount.enabled === true) {
+		const errors = getRelistDiscountFieldErrors(discount.percent, discount.maxPercent);
 		const message = errors.percent ?? errors.max;
 		if (message) {
 			return { ok: false, message };
 		}
 
 		if (wasEnabled) {
-			const samePercent = incoming.relistDiscountPercent === (existing?.relistDiscountPercent ?? DEFAULT_DISCOUNT_PERCENT);
-			const sameMax = incoming.relistDiscountMaxPercent === (existing?.relistDiscountMaxPercent ?? DEFAULT_MAX_DISCOUNT_PERCENT);
+			const samePercent = discount.percent === (existingDiscount?.percent ?? DEFAULT_DISCOUNT_PERCENT);
+			const sameMax = discount.maxPercent === (existingDiscount?.maxPercent ?? DEFAULT_MAX_DISCOUNT_PERCENT);
 			if (!samePercent || !sameMax) {
 				return { ok: false, message: 'Discount settings cannot be changed while the discount is enabled' };
 			}
 		} else {
-			data.relistDiscountBasePrice = null;
-			data.relistDiscountLastPrice = null;
+			discount.basePrice = null;
+			discount.lastPrice = null;
 		}
-	} else if (incoming.relistDiscountEnabled === false && wasEnabled) {
-		data.relistDiscountBasePrice = null;
-		data.relistDiscountLastPrice = null;
+	} else if (discount.enabled === false && wasEnabled) {
+		discount.basePrice = null;
+		discount.lastPrice = null;
 	}
 
-	return { ok: true, data };
+	return { ok: true, data: { ...incoming, relist: { ...incoming.relist, discount } } };
 }

@@ -62,22 +62,26 @@ const EbayItemMetadataSchema = new mongoose.Schema({
     finalShippingCost: { type: Number, required: false },
     originalListedAt: { type: Date, required: false },
     currentListedAt: { type: Date, required: false },
-    relistEnabled: { type: Boolean, default: false },
-    relistAt: { type: Date, required: false, default: null },
-    lastRelistAttemptAt: { type: Date, required: false },
-    lastRelistResult: { type: String, required: false },
-    relistAttemptCount: { type: Number, required: false, default: 0 },
-    relistDiscountEnabled: { type: Boolean, default: false },
-    relistDiscountPercent: { type: Number, required: false, default: 5 },
-    relistDiscountMaxPercent: { type: Number, required: false, default: 20 },
-    relistDiscountBasePrice: { type: Number, required: false, default: null },
-    relistDiscountLastPrice: { type: Number, required: false, default: null },
+    relist: {
+        enabled: { type: Boolean, default: false },
+        at: { type: Date, required: false, default: null },
+        lastAttemptAt: { type: Date, required: false },
+        lastResult: { type: String, required: false },
+        attemptCount: { type: Number, required: false, default: 0 },
+        discount: {
+            enabled: { type: Boolean, default: false },
+            percent: { type: Number, required: false, default: 5 },
+            maxPercent: { type: Number, required: false, default: 20 },
+            basePrice: { type: Number, required: false, default: null },
+            lastPrice: { type: Number, required: false, default: null }
+        }
+    },
     // Add other relevant fields like creation date, user ID, etc.
     createdAt: { type: Date, default: Date.now },
 });
 
 // enforce uniqueness per user+item
 EbayItemMetadataSchema.index({ itemId: 1, userId: 1 }, { unique: true });
-EbayItemMetadataSchema.index({ relistEnabled: 1, relistAt: 1, userId: 1 });
+EbayItemMetadataSchema.index({ 'relist.enabled': 1, 'relist.at': 1, userId: 1 });
 
 export const EbayItemMetadata = mongoose.model('EbayItemMetadata', EbayItemMetadataSchema);

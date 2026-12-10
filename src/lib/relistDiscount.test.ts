@@ -121,89 +121,71 @@ describe('nextDiscountPrice', () => {
 });
 
 describe('prepareRelistDiscountUpdate', () => {
-	const enabledExisting = {
-		relistDiscountEnabled: true,
-		relistDiscountPercent: 5,
-		relistDiscountMaxPercent: 20
-	};
+	const wrap = (discount: Record<string, unknown>) => ({ relist: { discount } });
+	const enabledExisting = wrap({ enabled: true, percent: 5, maxPercent: 20 });
+	const disabledExisting = wrap({ enabled: false });
 
 	it('rejects invalid values when enabling', () => {
-		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: true, relistDiscountPercent: 20, relistDiscountMaxPercent: 10 },
-			{ relistDiscountEnabled: false }
-		);
+		const result = prepareRelistDiscountUpdate(wrap({ enabled: true, percent: 20, maxPercent: 10 }), disabledExisting);
 		expect(result.ok).toBe(false);
 	});
 
 	it('rejects a discount over 50', () => {
-		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 51 },
-			null
-		);
+		const result = prepareRelistDiscountUpdate(wrap({ enabled: true, percent: 5, maxPercent: 51 }), null);
 		expect(result.ok).toBe(false);
 	});
 
 	it('clears the price anchors when the discount is newly enabled', () => {
 		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20, relistDiscountBasePrice: 99, relistDiscountLastPrice: 88 },
-			{ relistDiscountEnabled: false }
+			wrap({ enabled: true, percent: 5, maxPercent: 20, basePrice: 99, lastPrice: 88 }),
+			disabledExisting
 		);
-		expect(result).toMatchObject({ ok: true, data: { relistDiscountBasePrice: null, relistDiscountLastPrice: null } });
+		expect(result).toMatchObject({ ok: true, data: { relist: { discount: { basePrice: null, lastPrice: null } } } });
 	});
 
 	it('treats a missing existing record as newly enabled', () => {
-		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20 },
-			undefined
-		);
-		expect(result).toMatchObject({ ok: true, data: { relistDiscountBasePrice: null, relistDiscountLastPrice: null } });
+		const result = prepareRelistDiscountUpdate(wrap({ enabled: true, percent: 5, maxPercent: 20 }), undefined);
+		expect(result).toMatchObject({ ok: true, data: { relist: { discount: { basePrice: null, lastPrice: null } } } });
 	});
 
 	it('rejects changing the percentages while the discount stays enabled', () => {
-		expect(
-			prepareRelistDiscountUpdate({ relistDiscountEnabled: true, relistDiscountPercent: 6, relistDiscountMaxPercent: 20 }, enabledExisting).ok
-		).toBe(false);
-		expect(
-			prepareRelistDiscountUpdate({ relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 25 }, enabledExisting).ok
-		).toBe(false);
+		expect(prepareRelistDiscountUpdate(wrap({ enabled: true, percent: 6, maxPercent: 20 }), enabledExisting).ok).toBe(false);
+		expect(prepareRelistDiscountUpdate(wrap({ enabled: true, percent: 5, maxPercent: 25 }), enabledExisting).ok).toBe(false);
 	});
 
 	it('accepts an unchanged enabled update and ignores client-sent price anchors', () => {
 		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20, relistDiscountBasePrice: 1, relistDiscountLastPrice: 2 },
+			wrap({ enabled: true, percent: 5, maxPercent: 20, basePrice: 1, lastPrice: 2 }),
 			enabledExisting
 		);
 		expect(result.ok).toBe(true);
 		if (result.ok) {
-			expect(result.data).not.toHaveProperty('relistDiscountBasePrice');
-			expect(result.data).not.toHaveProperty('relistDiscountLastPrice');
+			expect(result.data.relist?.discount).not.toHaveProperty('basePrice');
+			expect(result.data.relist?.discount).not.toHaveProperty('lastPrice');
 		}
 	});
 
 	it('clears the price anchors when the discount is switched off', () => {
-		const result = prepareRelistDiscountUpdate({ relistDiscountEnabled: false }, enabledExisting);
-		expect(result).toMatchObject({ ok: true, data: { relistDiscountBasePrice: null, relistDiscountLastPrice: null } });
+		const result = prepareRelistDiscountUpdate(wrap({ enabled: false }), enabledExisting);
+		expect(result).toMatchObject({ ok: true, data: { relist: { discount: { basePrice: null, lastPrice: null } } } });
 	});
 
 	it('allows changing percentages while the discount is disabled', () => {
-		const result = prepareRelistDiscountUpdate(
-			{ relistDiscountEnabled: false, relistDiscountPercent: 12, relistDiscountMaxPercent: 30 },
-			{ relistDiscountEnabled: false }
-		);
-		expect(result).toMatchObject({ ok: true, data: { relistDiscountPercent: 12, relistDiscountMaxPercent: 30 } });
+		const result = prepareRelistDiscountUpdate(wrap({ enabled: false, percent: 12, maxPercent: 30 }), disabledExisting);
+		expect(result).toMatchObject({ ok: true, data: { relist: { discount: { percent: 12, maxPercent: 30 } } } });
 	});
 
 	it('does not touch discount state for an unrelated metadata update', () => {
-		const result = prepareRelistDiscountUpdate({ relistDiscountBasePrice: 50, relistDiscountLastPrice: 40 }, enabledExisting);
+		const result = prepareRelistDiscountUpdate(wrap({ basePrice: 50, lastPrice: 40 }), enabledExisting);
 		expect(result.ok).toBe(true);
 		if (result.ok) {
-			expect(result.data).toEqual({});
+			expect(result.data.relist?.discount).toEqual({});
 		}
 	});
 
 	it('does not mutate its input', () => {
-		const incoming = { relistDiscountEnabled: true, relistDiscountPercent: 5, relistDiscountMaxPercent: 20, relistDiscountBasePrice: 1 };
-		prepareRelistDiscountUpdate(incoming, { relistDiscountEnabled: false });
-		expect(incoming.relistDiscountBasePrice).toBe(1);
+		const incoming = wrap({ enabled: true, percent: 5, maxPercent: 20, basePrice: 1 });
+		prepareRelistDiscountUpdate(incoming, disabledExisting);
+		expect(incoming.relist.discount.basePrice).toBe(1);
 	});
 });
