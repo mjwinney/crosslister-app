@@ -9,9 +9,11 @@
 		lastRelistResult?: string | null;
 	} = $props();
 
-	// Only the exact success result is clean; partial successes also need attention.
+	// Diagnostics may follow a clean success; partial successes still need attention.
 	let failed = $derived(
-		!!lastRelistResult?.trim() && lastRelistResult.trim().toLowerCase() !== 'success'
+		!!lastRelistResult?.trim() &&
+			lastRelistResult.trim().toLowerCase() !== 'success' &&
+			!lastRelistResult.startsWith('success\nDiagnostics: ')
 	);
 	let label = $derived(
 		failed

@@ -14,7 +14,7 @@ vi.mock('$lib/server/DatabaseUtils', async (importOriginal) => ({
 	...(await importOriginal<typeof import('$lib/server/DatabaseUtils')>()),
 	getEbayTokensFromDB: vi.fn(async () => ({
 		status: 'success',
-		data: { accessToken: 'token', refreshToken: 'refresh', refreshTokenStatus: 'valid', sellerUsername: 'seller' }
+		data: { accessToken: 'test-access-secret', refreshToken: 'test-refresh-secret', refreshTokenStatus: 'valid', sellerUsername: 'seller' }
 	}))
 }));
 
@@ -116,7 +116,7 @@ describe('relist-due with a discount', () => {
 		const saved = await load('item-1-relisted');
 		expect(saved).toMatchObject({
 			relist: {
-				lastResult: 'success',
+				lastResult: expect.stringMatching(/^success\nDiagnostics: /),
 				attemptCount: 0,
 				discount: {
 					basePrice: 100,
@@ -173,7 +173,7 @@ describe('relist-due with a discount', () => {
 		const saved = await load('item-1');
 		expect(saved).toMatchObject({
 			relist: {
-				lastResult: 'invalid relist discount settings',
+				lastResult: expect.stringMatching(/^invalid relist discount settings\nDiagnostics: /),
 				attemptCount: 1,
 				discount: {
 					basePrice: null,
@@ -200,7 +200,7 @@ describe('relist-due with a discount', () => {
 		const saved = await load('item-1');
 		expect(saved).toMatchObject({
 			relist: {
-				lastResult: 'failed: AddItem failed (HTTP 200): {"Errors":{"ErrorCode":123,"LongMessage":"Choose a valid category."}}',
+				lastResult: expect.stringContaining('failed: AddItem failed (HTTP 200): {"Errors":{"ErrorCode":123,"LongMessage":"Choose a valid category."}}'),
 				attemptCount: 1,
 				discount: {
 					basePrice: 100,
@@ -209,6 +209,54 @@ describe('relist-due with a discount', () => {
 				at: due
 			}
 		});
+	});
+
+	it('records safe diagnostics for a failed attempt without storing credentials', async () => {
+		relistMock.mockResolvedValue({
+			status: 400,
+			message: 'endListing rejected test-access-secret and test-refresh-secret'
+		});
+		await seed('item-1');
+
+		await callCron(authorized);
+
+		const saved = await load('item-1');
+		const lastResult = saved!.relist!.lastResult!;
+		const [message, diagnostics] = lastResult.split('\nDiagnostics: ');
+		expect(message).toBe('failed: endListing rejected [REDACTED] and [REDACTED]');
+		expect(JSON.parse(diagnostics)).toMatchObject({
+			itemId: 'item-1',
+			currentItemId: 'item-1',
+			sellerUsername: 'seller',
+			accessTokenPresent: true,
+			accessTokenLast4: 'cret',
+			tradingApiHost: expect.any(String),
+			graphqlApiHost: expect.any(String),
+			relistStatus: 400,
+			requiresManualReview: false,
+			attemptedAt: saved!.relist!.lastAttemptAt!.toISOString(),
+			attemptNumber: 1
+		});
+		expect(lastResult).not.toContain('test-access-secret');
+		expect(lastResult).not.toContain('test-refresh-secret');
+	});
+
+	it('does not expose a complete short access token', async () => {
+		vi.mocked(db.getEbayTokensFromDB).mockResolvedValueOnce({
+			status: 'success',
+			data: {
+				accessToken: 'abcd', refreshToken: 'test-refresh-secret', refreshTokenStatus: 'valid',
+				sellerUsername: 'seller', reauthorizationRequired: false
+			}
+		});
+		relistMock.mockResolvedValue({ status: 400, message: 'eBay rejected the request' });
+		await seed('item-1');
+
+		await callCron(authorized);
+
+		const lastResult = (await load('item-1'))!.relist!.lastResult!;
+		expect(JSON.parse(lastResult.split('\nDiagnostics: ')[1]).accessTokenLast4).toBeNull();
+		expect(lastResult).not.toContain('abcd');
 	});
 
 	it('disables automatic relisting when a replacement is not confirmed after ending the original', async () => {
@@ -240,7 +288,7 @@ describe('relist-due with a discount', () => {
 		expect(body).toEqual({ processed: 1, succeeded: 0, failed: 1 });
 		expect(await load('item-1')).toMatchObject({
 			relist: {
-				lastResult: 'error: network down',
+				lastResult: expect.stringMatching(/^error: network down\nDiagnostics: /),
 				discount: {
 					basePrice: null,
 					lastPrice: null

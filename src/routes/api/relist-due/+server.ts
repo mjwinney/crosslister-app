@@ -16,6 +16,15 @@ const USER_BATCH_LIMIT = 10;
 const ITEMS_PER_USER_LIMIT = 50;
 const TIME_BUDGET_MS = 45_000;
 
+function endpointHost(endpoint: string | undefined): string {
+    if (!endpoint) return 'not configured';
+    try {
+        return new URL(endpoint).host;
+    } catch {
+        return 'invalid URL';
+    }
+}
+
 // Vercel Cron invokes this endpoint with a bearer secret; one run processes due listings until its time budget is nearly spent.
 export const GET: RequestHandler = async ({ request }) => {
     console.log(`relist-due: RequestHandler ENTER`);
@@ -72,6 +81,7 @@ export const GET: RequestHandler = async ({ request }) => {
                 let result = 'unknown error';
                 let ok = false;
                 let requiresManualReview = false;
+                let relistStatus: number | null = null;
                 // Relisting creates a new eBay item id; metadata must be updated under it.
                 let currentItemId = itemId;
                 let listedAt: Date | undefined;
@@ -102,6 +112,7 @@ export const GET: RequestHandler = async ({ request }) => {
                                   }
                                 : undefined
                         );
+                        relistStatus = response.status;
                         ok = response.status === 200;
                         requiresManualReview = 'requiresManualReview' in response && response.requiresManualReview === true;
                         if (ok && 'data' in response && response.data?.newItemId) {
@@ -130,14 +141,34 @@ export const GET: RequestHandler = async ({ request }) => {
                 }
 
                 const attemptTime = new Date();
+                for (const token of [locals?.ebayAccessToken, locals?.ebayRefreshToken]) {
+                    if (token) result = result.split(token).join('[REDACTED]');
+                }
+                const attemptCount = ok ? 0 : (metadata.relist?.attemptCount ?? 0) + 1;
+                const diagnostics = {
+                    itemId,
+                    currentItemId,
+                    sellerUsername: locals?.ebaySellerUsername ?? null,
+                    accessTokenPresent: Boolean(locals?.ebayAccessToken),
+                    accessTokenLast4: locals?.ebayAccessToken && locals.ebayAccessToken.length > 4
+                        ? locals.ebayAccessToken.slice(-4)
+                        : null,
+                    tradingApiHost: endpointHost(env.EBAY_TRADING_API_ENDPOINT),
+                    graphqlApiHost: endpointHost(env.EBAY_GRAPHQL_ENDPOINT),
+                    relistStatus,
+                    requiresManualReview,
+                    attemptedAt: attemptTime.toISOString(),
+                    attemptNumber: (metadata.relist?.attemptCount ?? 0) + 1
+                };
+                const lastResult = `${result}\nDiagnostics: ${JSON.stringify(diagnostics)}`;
                 console.log(`relist-due: item ${itemId} user ${userId} ok=${ok} result=${result}; updating metadata`);
 
                 // Record every attempt; only successful relists advance the next due date and reset retries.
                 const updateStatus = await updateEbayMetadata(userId, currentItemId, {
                     relist: {
                         lastAttemptAt: attemptTime,
-                        lastResult: result,
-                        attemptCount: ok ? 0 : (metadata.relist?.attemptCount ?? 0) + 1,
+                        lastResult,
+                        attemptCount,
                         ...(requiresManualReview ? { enabled: false } : {}),
                         ...(ok
                             ? {

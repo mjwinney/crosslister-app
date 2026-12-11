@@ -151,6 +151,8 @@ Notes from the current code:
 10. `relist-due/+server.ts` passes the discount settings when `relistDiscountEnabled` is true. If the stored percent and max are invalid, the item is skipped with the result `invalid relist discount settings` instead of relisting at an unintended price. After a successful relist it saves `relistDiscountBasePrice` and `relistDiscountLastPrice` (the new price) with the existing success update. At the floor the relist still happens, at the unchanged price.
 
 Trading `GetItem` is followed by Listing API `endListing` and then Trading `AddItem`. The end reason is `NOT_AVAILABLE`. A failed or unconfirmed end prevents creation of a replacement. The failure is recorded in `lastRelistResult`; if the end outcome is uncertain, or `AddItem` fails after the original was ended, automatic relisting is disabled and the listings should be checked before retrying. `endListing` requires the `sell.listing` OAuth scope and existing users must reconnect.
+
+Automatic attempts store a readable result followed by JSON diagnostics in `relist.lastResult`: listing IDs, connected seller, token presence and its final four characters, API hosts, relist result status, review flag, timestamp, and attempt number. Token presence does not verify its identity, validity, or scopes. Full access and refresh tokens are not stored in the diagnostics; access tokens of four characters or fewer are not partially displayed.
 11. The test action `relistEbayItemsWithPriceChange` in `+page.server.ts` now passes `10` (a 10% discount) instead of `-10`.
 
 Checked by running `nextDiscountPrice` repeatedly from a base of 100: 5/20 gives 95, 90.25, 85.74, 81.45, 80, 80; 10/15 gives 90, 85, 85; 3/7 gives 97, 94.09, 93, 93.

@@ -3,7 +3,16 @@ import { describe, expect, it } from 'vitest';
 import RelistBadge from './RelistBadge.svelte';
 
 describe('RelistBadge', () => {
-	it.each([undefined, null, '', '  ', 'success', ' SUCCESS '])(
+	it.each([
+		undefined,
+		null,
+		'',
+		'  ',
+		'success',
+		' SUCCESS ',
+		'success\nDiagnostics: {"itemId":"123"}',
+		'success\nDiagnostics: {\n  "warnings": ["example"]\n}'
+	])(
 		'keeps the normal countdown for result %s',
 		(lastRelistResult) => {
 			const { body } = render(RelistBadge, {
@@ -21,6 +30,10 @@ describe('RelistBadge', () => {
 		'error: network down',
 		'invalid relist discount settings',
 		'success; old listing still active: EndItem failed',
+		'success; error: network down\nDiagnostics: {}',
+		'SUCCESS\nDiagnostics: {}',
+		' success\nDiagnostics: {}',
+		'success\nDiagnostics:{}',
 		'relisted as 123 but DB itemId swap failed'
 	])('marks a recorded problem as failed: %s', (lastRelistResult) => {
 		const { body } = render(RelistBadge, {

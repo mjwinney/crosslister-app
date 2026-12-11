@@ -160,6 +160,22 @@ describe('relist eBay failure details', () => {
 		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
 	});
 
+	it('includes eBay validation descriptions and does not create a replacement', async () => {
+		responses.endListing = { body: JSON.stringify({ data: { endListing: {
+			__typename: 'EndListingValidationError', errorCode: 'LSTNG_END_VALIDATION_ERROR',
+			errorMessage: 'Unable to end listing.',
+			violations: [{ violationCode: 'LSTNG_USER_NOT_SELLER', violationDescription: 'Seller does not match.' }]
+		} } }) };
+
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
+			status: 400,
+			message: 'eBay endListing validation failed: LSTNG_END_VALIDATION_ERROR (LSTNG_USER_NOT_SELLER): Unable to end listing.; Seller does not match.'
+		});
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+		const request = JSON.parse(calls[1].body);
+		expect(request.query).toContain('errorCode errorMessage violations { violationCode violationDescription }');
+	});
+
 	it('requires review when the endListing request loses its response', async () => {
 		const defaultFetch = vi.mocked(fetch).getMockImplementation()!;
 		vi.mocked(fetch)
@@ -172,6 +188,16 @@ describe('relist eBay failure details', () => {
 			requiresManualReview: true
 		});
 		expect(fetch).toHaveBeenCalledTimes(2);
+	});
+
+	it('preserves GraphQL error messages for later diagnosis', async () => {
+		responses.endListing = { body: JSON.stringify({ errors: [{ message: 'GraphQL execution failed' }] }) };
+
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
+			message: expect.stringContaining('GraphQL execution failed'),
+			requiresManualReview: true
+		});
+		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
 	});
 
 	it('accepts an endListing warning before creating the replacement', async () => {

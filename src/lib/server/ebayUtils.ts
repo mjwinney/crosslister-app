@@ -2319,7 +2319,7 @@ export async function delistEbayItem(locals: App.Locals, itemId: string): Promis
         endListing(input: $input) {
             __typename
             ... on EndListingSuccess { listing { listingId } warnings { warningCode } }
-            ... on EndListingValidationError { errorCode violations { violationCode } }
+            ... on EndListingValidationError { errorCode errorMessage violations { violationCode violationDescription } }
         }
     }`;
     try {
@@ -2340,7 +2340,7 @@ export async function delistEbayItem(locals: App.Locals, itemId: string): Promis
             const errors = isRecord(body) && Array.isArray(body.errors) ? body.errors.flatMap((entry: unknown) =>
                 isRecord(entry) && typeof entry.message === 'string' ? [entry.message] : []) : [];
             console.error('eBay endListing returned GraphQL errors or an incomplete response:', errors);
-            return { ok: false, message: 'eBay endListing returned errors or an incomplete response', requiresManualReview: true };
+            return { ok: false, message: `eBay endListing returned errors or an incomplete response${errors.length ? `: ${errors.join('; ')}` : ''}`, requiresManualReview: true };
         }
         const result = body.data.endListing;
         if (result.__typename === 'EndListingValidationError') {
@@ -2349,8 +2349,15 @@ export async function delistEbayItem(locals: App.Locals, itemId: string): Promis
                 ? result.violations.flatMap((violation: unknown) =>
                     isRecord(violation) && typeof violation.violationCode === 'string' ? [violation.violationCode] : [])
                 : [];
+            const details = [
+                typeof result.errorMessage === 'string' ? result.errorMessage : '',
+                ...(Array.isArray(result.violations)
+                    ? result.violations.flatMap((violation: unknown) =>
+                        isRecord(violation) && typeof violation.violationDescription === 'string' ? [violation.violationDescription] : [])
+                    : [])
+            ].filter((detail) => detail.trim());
             console.error('eBay endListing validation failed:', { code, violations });
-            return { ok: false, message: `eBay endListing validation failed: ${code}${violations.length ? ` (${violations.join(', ')})` : ''}` };
+            return { ok: false, message: `eBay endListing validation failed: ${code}${violations.length ? ` (${violations.join(', ')})` : ''}${details.length ? `: ${details.join('; ')}` : ''}` };
         }
         if (result.__typename !== 'EndListingSuccess' || !isRecord(result.listing) || result.listing.listingId !== itemId) {
             console.error('eBay endListing returned an unconfirmed outcome');
