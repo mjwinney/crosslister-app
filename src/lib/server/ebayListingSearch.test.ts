@@ -31,6 +31,8 @@ describe('eBay listing search', () => {
 		['an auction', { listingTerms: { listingFormat: 'AUCTION' } }, 'Only fixed price listings can be relisted.'],
 		['a non-US listing', { marketplace: 'EBAY_GB' }, 'Only eBay US listings can be relisted.'],
 		['a variation listing', { __typename: 'VariationListing' }, 'Listings with variations cannot be relisted.'],
+		['a listing with a previous sale', { items: [{ itemTerms: { availability: { quantityAvailable: 1, quantitySold: 1 } } }] },
+			'Listings that have already sold cannot be relisted.'],
 		['more than one available item', { items: [{ itemTerms: { availability: { quantityAvailable: 3 } } }] },
 			'Only listings with 1 available item can be relisted (this one has 3).']
 	])('determines relist eligibility for %s', async (_name, overrides, reason) => {

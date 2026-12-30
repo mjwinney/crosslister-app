@@ -519,6 +519,9 @@ export async function replaceEbayItemId(userId: string, oldItemId: string, newIt
             {
                 $set: {
                     itemId: newItemId,
+                    'relist.lastAttemptAt': startTime ?? new Date(),
+                    'relist.lastResult': 'success',
+                    'relist.attemptCount': 0,
                     ...(startTime ? { currentListedAt: startTime, 'listing.listedTime': startTime } : {}),
                     ...(newPrice !== undefined ? { 'listing.currentPrice': String(newPrice) } : {})
                 }
@@ -573,6 +576,8 @@ export async function getDueRelistGroupsByUser(
             $match: {
                 'relist.enabled': true,
                 'relist.at': { $ne: null, $lte: now },
+                'sold.soldTime': null,
+                soldTime: null,
                 ...(excludeUserIds.length ? { userId: { $nin: excludeUserIds } } : {})
             }
         },
@@ -613,7 +618,9 @@ export async function getItemsDueForRelist(now: Date, limit = 50): Promise<{ ok:
 
     const items = await EbayItemMetadata.find({
         'relist.enabled': true,
-        'relist.at': { $ne: null, $lte: now }
+        'relist.at': { $ne: null, $lte: now },
+        'sold.soldTime': null,
+        soldTime: null
     })
     .limit(limit)
     .lean()

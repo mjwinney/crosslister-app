@@ -1,4 +1,4 @@
-import { getEbayListingStart, StatusCodes, updateEbayMetadata, type MetaDataModel } from '$lib/server/DatabaseUtils';
+import { getEbayListingStart, markRelistFailure, StatusCodes, updateEbayMetadata, type MetaDataModel } from '$lib/server/DatabaseUtils';
 import { prepareRelistDiscountUpdate } from '$lib/relistDiscount';
 import { getRelistAt } from '$lib/relistSchedule';
 import { readMetadataRequest } from '$lib/server/metadataRequest';
@@ -116,16 +116,32 @@ export const actions: Actions = {
     },
     relistEbayItemsWithPriceChange: async ({ request, locals }) => {
         console.log('page.server.ts: relistEbayItemsWithPriceChange: ENTER');
+        const userId = locals.session?.userId;
+        if (!userId) return fail(401, { message: 'Sign in to relist an item' });
         const formData = await request.formData();
-        const itemId = formData.get('itemId') as string;
+        const itemId = formData.get('itemId');
+        if (typeof itemId !== 'string' || !itemId.trim()) return fail(400, { message: 'An item ID is required' });
 
         console.log('page.server.ts: relistEbayItemsWithPriceChange: itemID:', itemId);
 
-        const response = await relistEbayItemsWithPriceChange(locals, itemId, 10);
+        const recordFailure = async () => {
+            const status = await markRelistFailure(userId, itemId, 'failed: manual relist');
+            if (status !== StatusCodes.OK) {
+                console.error(`Failed to record manual relist failure for itemId:${itemId} userId:${userId}, status:${status}`);
+            }
+        };
+        let response: Awaited<ReturnType<typeof relistEbayItemsWithPriceChange>>;
+        try {
+            response = await relistEbayItemsWithPriceChange(locals, itemId, 10);
+        } catch (error) {
+            await recordFailure();
+            throw error;
+        }
 
-        if (response.status !== 200) {
+        if (response.status !== 200 || ('data' in response && response.data?.idSwapped === false)) {
+            await recordFailure();
             console.log('page.server.ts: relistEbayItemsWithPriceChange: failed');
-            return fail(500, { message: "Failed to relist eBay item with price change" });
+            return fail(500, { message: 'Relist failed or could not be saved. Check eBay before retrying.' });
         }
 
         console.log('page.server.ts: relistEbayItemsWithPriceChange: successful');

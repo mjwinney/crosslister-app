@@ -137,6 +137,20 @@ describe('relist reads', () => {
 		expect(result.ok && result.data).toEqual([]);
 	});
 
+	it('excludes sold records in both current and legacy layouts from due reads', async () => {
+		await seedDue();
+		await db.updateEbayMetadata(USER, 'sold', { soldTime: due, relist: { enabled: true, at: due } }, true);
+		await EbayItemMetadata.create({ userId: USER, itemId: 'legacy-sold', soldTime: due, relist: { enabled: true, at: due } });
+		await db.updateEbayMetadata('user-2', 'sold', { relist: { enabled: true, at: due } }, true);
+
+		const grouped = await db.getDueRelistGroupsByUser(now, 10, 10);
+		expect(grouped.ok && grouped.data.map((group) => [group.userId, group.items.map((item) => item.itemId)]).sort())
+			.toEqual([[USER, ['item-1']], ['user-2', ['sold']]]);
+		const flat = await db.getItemsDueForRelist(now);
+		expect(flat.ok && flat.data.map(({ userId, itemId }) => `${userId}:${itemId}`).sort())
+			.toEqual(['user-1:item-1', 'user-2:sold']);
+	});
+
 	it('getItemsDueForRelist returns the discount fields', async () => {
 		await seedDue();
 
@@ -179,13 +193,42 @@ describe('replaceEbayItemId', () => {
 		expect(moved?.relist?.discount?.enabled).toBe(true);
 		expect(moved?.purchasePrice).toBe(12);
 		expect(moved?.currentListedAt).toEqual(listedAt);
+		expect(moved?.relist).toMatchObject({ lastAttemptAt: listedAt, lastResult: 'success', attemptCount: 0 });
 
 		// Verify mapped result includes all fields
 		const result = await db.getEbayMetadata(USER, 'new-id');
 		expect(result.ok).toBe(true);
 		if (result.ok) {
-			expect(result.data).toMatchObject({ ...discountFields, purchasePrice: 12 });
+			expect(result.data).toMatchObject({
+				...discountFields,
+				purchasePrice: 12,
+				relist: { ...discountFields.relist, lastAttemptAt: listedAt, lastResult: 'success' }
+			});
 		}
+	});
+
+	it('records a later failure instead of reporting the previous success', async () => {
+		const first = new Date('2026-03-01T00:00:00.000Z');
+		const second = new Date('2026-04-01T00:00:00.000Z');
+		await db.updateEbayMetadata(USER, 'old-id', { purchasePrice: 12 }, true);
+		await db.replaceEbayItemId(USER, 'old-id', 'middle-id', first);
+		await db.replaceEbayItemId(USER, 'middle-id', 'new-id', second);
+		await db.markRelistFailure(USER, 'new-id', 'failed');
+		await db.updateEbayMetadata(USER, 'new-id', { relist: { enabled: false } });
+
+		expect((await load('new-id'))?.relist).toMatchObject({ lastResult: 'failed', lastAttemptAt: expect.any(Date) });
+	});
+
+	it('records a relist date when no start time is supplied', async () => {
+		await db.updateEbayMetadata(USER, 'old-id', { purchasePrice: 12 }, true);
+		const before = Date.now();
+		await db.replaceEbayItemId(USER, 'old-id', 'new-id');
+		const after = Date.now();
+
+		const date = (await load('new-id'))?.relist?.lastAttemptAt;
+		expect(date).toBeInstanceOf(Date);
+		expect(date!.getTime()).toBeGreaterThanOrEqual(before);
+		expect(date!.getTime()).toBeLessThanOrEqual(after);
 	});
 });
 
@@ -200,6 +243,7 @@ describe('markRelistSuccess / markRelistFailure', () => {
 		const saved = await load('item-1');
 		expect(saved?.relist?.attemptCount).toBe(0);
 		expect(saved?.relist?.lastResult).toBe('success');
+		expect(saved?.relist?.lastAttemptAt).toEqual(listedAt);
 		expect(saved?.relist?.at).toEqual(new Date('2026-04-29T00:00:00.000Z'));
 	});
 

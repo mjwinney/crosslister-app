@@ -59,6 +59,10 @@ The inventory snapshot stores active membership and indexed original-listing dat
 
 Listing search, ending and creating listings default to `https://graphqlapi.ebay.com/graphql`. Set `EBAY_GRAPHQL_ENDPOINT` to the appropriate GraphQL endpoint when using a different environment. The unsold page filters ended listings by quantities sold and must retrieve all ended listings; it reports an error if eBay cannot return a complete result. Relisting reads the live listing with Trading API `GetItem`, ends it with Listing API `endListing` (reason `NOT_AVAILABLE`), then creates the replacement with `createListing`. Only fixed price eBay US listings with one available item and no variations are relisted; others are reported and left live. On the Active page, the Relist menu is greyed out for those listings, with a warning icon explaining why. Eligibility is recorded during inventory sync, so use **Refresh inventory** after a listing changes. A listing with relisting already enabled keeps the menu open so it can be turned off.
 
+Automatic relisting skips records already marked sold. Before ending a listing, the app also requires eBay to report it as active with no items sold; missing status or sales data prevents relisting. Skipped listings retain their automatic relist settings.
+
+The Sold page's Relisted field shows the date of the app's latest relist attempt, whether or not it succeeded. It shows Unknown when no attempt is recorded; relists performed outside the app are not tracked.
+
 If `endListing` reports `LSTNG_USER_NOT_SELLER`, verify that the connected eBay account owns the listing, the listing ID is correct, and the configured endpoints use the same eBay environment. The relist error includes eBay's validation descriptions when provided.
 
 Server logs prefixed `sellerListingSearch` show which listing method was called and the request and response pagination counts. They do not include access tokens or listing contents.

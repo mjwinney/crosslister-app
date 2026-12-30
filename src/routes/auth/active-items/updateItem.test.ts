@@ -14,6 +14,7 @@ const db = await import('$lib/server/DatabaseUtils');
 const { EbayItemMetadata } = await import('$lib/server/models/ebay-item-metadata');
 const { EbayActiveItems } = await import('$lib/server/models/ebay-active-items');
 const { actions } = await import('./+page.server');
+const { relistEbayItemsWithPriceChange } = await import('$lib/server/ebayUtils');
 
 const USER = 'user-1';
 
@@ -63,6 +64,50 @@ describe('updateItem', () => {
 
 		await callUpdateItem({ relist: { enabled: true, at: '2028-01-01T00:00:00.000Z' }, purchasePrice: 12 });
 		expect(await load()).toMatchObject({ relist: { at: expected }, purchasePrice: 12 });
+	});
+
+	describe('manual relist attempts', () => {
+		async function relist() {
+			const formData = new FormData();
+			formData.set('itemId', 'item-1');
+			const request = new Request('http://localhost/auth/active-items?/relistEbayItemsWithPriceChange', {
+				method: 'POST',
+				body: formData
+			});
+			return (actions.relistEbayItemsWithPriceChange as any)({ request, locals: signedIn });
+		}
+
+		it('records a failed manual attempt after an earlier success', async () => {
+			await db.updateEbayMetadata(USER, 'item-1', {
+				relist: { lastResult: 'success', lastAttemptAt: new Date('2026-01-01T00:00:00Z') }
+			}, true);
+			vi.mocked(relistEbayItemsWithPriceChange).mockResolvedValueOnce({ status: 400, message: 'failed' });
+
+			expect((await relist()).status).toBe(500);
+			expect((await load())?.relist).toMatchObject({
+				lastResult: 'failed: manual relist',
+				lastAttemptAt: expect.any(Date)
+			});
+		});
+
+		it('records unexpected manual errors before propagating them', async () => {
+			await db.updateEbayMetadata(USER, 'item-1', { relist: { lastResult: 'success' } }, true);
+			vi.mocked(relistEbayItemsWithPriceChange).mockRejectedValueOnce(new Error('network error'));
+
+			await expect(relist()).rejects.toThrow('network error');
+			expect((await load())?.relist?.lastResult).toBe('failed: manual relist');
+		});
+
+		it('records an unsuccessful metadata move instead of reporting success', async () => {
+			await db.updateEbayMetadata(USER, 'item-1', { relist: { lastResult: 'success' } }, true);
+			vi.mocked(relistEbayItemsWithPriceChange).mockResolvedValueOnce({
+				status: 200,
+				data: { newItemId: 'new-id', idSwapped: false }
+			});
+
+			expect((await relist()).status).toBe(500);
+			expect((await load())?.relist?.lastResult).toBe('failed: manual relist');
+		});
 	});
 
 	it('rejects enabling without an active listing start time', async () => {

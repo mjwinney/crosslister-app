@@ -72,6 +72,25 @@ describe('relist-due authorization', () => {
 });
 
 describe('relist-due without a discount', () => {
+	it('does not call eBay for items already recorded as sold', async () => {
+		await seed('item-1');
+		await db.updateEbayMetadata(USER, 'item-1', { soldTime: new Date('2026-01-02T00:00:00Z') });
+
+		expect(await (await callCron(authorized)).json()).toEqual({ processed: 0, succeeded: 0, failed: 0 });
+		expect(relistMock).not.toHaveBeenCalled();
+		expect((await load('item-1'))?.relist?.enabled).toBe(true);
+	});
+
+	it('leaves relisting enabled when eBay reports that an item is not active', async () => {
+		await seed('item-1');
+		relistMock.mockResolvedValue({ status: 400, message: 'Listing item-1 was not relisted: its eBay status is Ended, not Active' });
+
+		expect(await (await callCron(authorized)).json()).toEqual({ processed: 1, succeeded: 0, failed: 1 });
+		expect(await load('item-1')).toMatchObject({
+			relist: { enabled: true, at: due, lastResult: expect.stringContaining('not Active') }
+		});
+	});
+
 	it('processes a due item without requiring a schedule marker', async () => {
 		await db.updateEbayMetadata(USER, 'legacy', { relist: { enabled: true, at: due } }, true);
 
@@ -117,6 +136,7 @@ describe('relist-due with a discount', () => {
 		expect(saved).toMatchObject({
 			relist: {
 				lastResult: expect.stringMatching(/^success\nDiagnostics: /),
+				lastAttemptAt: expect.any(Date),
 				attemptCount: 0,
 				discount: {
 					basePrice: 100,

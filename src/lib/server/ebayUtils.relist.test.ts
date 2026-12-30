@@ -10,6 +10,10 @@ const locals = { ebayAccessToken: 'token', session: { userId: 'user-1' } } as un
 let livePrice: number | string;
 let liveTitle: string;
 let liveType: string;
+let listingStatus: string | null;
+let quantitySold: string | null;
+let quantity: string;
+let listingOnHold: boolean;
 let calls: { name: string; body: string }[];
 let getItemStatus: number;
 let responses: Record<string, { body: string; status?: number }>;
@@ -18,6 +22,10 @@ beforeEach(() => {
 	livePrice = 100;
 	liveTitle = 'Test item';
 	liveType = 'FixedPriceItem';
+	listingStatus = 'Active';
+	quantitySold = '0';
+	quantity = '1';
+	listingOnHold = false;
 	getItemStatus = 200;
 	calls = [];
 	responses = {};
@@ -33,12 +41,12 @@ beforeEach(() => {
 				return new Response(responses[name].body, { status: responses[name].status });
 			}
 			if (name === 'GetItem') {
-				const xml = `<GetItemResponse><Ack>Success</Ack><Item><Title>${liveTitle}</Title><SellingStatus><CurrentPrice currencyID="USD">${livePrice}</CurrentPrice></SellingStatus>
-					<ListingType>${liveType}</ListingType><Site>US</Site><Quantity>2</Quantity><Description>&lt;p&gt;Nice&lt;/p&gt;</Description>
+				const xml = `<GetItemResponse><Ack>Success</Ack><Item><Title>${liveTitle}</Title><SellingStatus><CurrentPrice currencyID="USD">${livePrice}</CurrentPrice>${listingStatus === null ? '' : `<ListingStatus>${listingStatus}</ListingStatus>`}${quantitySold === null ? '' : `<QuantitySold>${quantitySold}</QuantitySold>`}${listingOnHold ? '<ListingOnHold>true</ListingOnHold>' : ''}</SellingStatus>
+					<ListingType>${liveType}</ListingType><Site>US</Site><Quantity>${quantity}</Quantity><Description>&lt;p&gt;Nice&lt;/p&gt;</Description>
 					<PrimaryCategory><CategoryID>123</CategoryID></PrimaryCategory><Country>US</Country><PostalCode>02134</PostalCode>
 					<PictureDetails><PictureURL>https://i.ebayimg.com/a.jpg</PictureURL></PictureDetails>
 					<SellerProfiles><SellerShippingProfile><ShippingProfileID>55</ShippingProfileID></SellerShippingProfile></SellerProfiles></Item></GetItemResponse>`;
-				return new Response(xml.replace('<SellingStatus>', '<SellingStatus><QuantitySold>1</QuantitySold>'), { status: getItemStatus });
+				return new Response(xml, { status: getItemStatus });
 			}
 			if (name === 'createListing') {
 				return Response.json({ data: { createListing: {
@@ -108,6 +116,45 @@ describe('relistEbayItemsWithPriceChange validation', () => {
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 5);
 
 		expect(result.status).toBe(400);
+		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+	});
+
+	it.each(['Ended', 'Completed', 'CustomCode', null])(
+		'does not end or recreate a listing with status %s',
+		async (status) => {
+			listingStatus = status;
+			const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
+			expect(result).toMatchObject({ status: 400, message: expect.stringContaining('not Active') });
+			expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		}
+	);
+
+	it.each(['1', '2'])('does not relist a listing with %s previously sold', async (sold) => {
+		quantitySold = sold;
+		quantity = String(Number(sold) + 1);
+		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
+		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('already sold') });
+		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+	});
+
+	it('does not relist a listing on hold', async () => {
+		listingOnHold = true;
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0))
+			.toMatchObject({ status: 400, message: expect.stringContaining('on hold') });
+		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+	});
+
+	it('does not relist an active listing without an available unit', async () => {
+		quantity = '0';
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0))
+			.toMatchObject({ status: 400, message: expect.stringContaining('1 available item') });
+		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+	});
+
+	it.each([null, '', '-1', 'invalid'])('does not relist when quantity sold is %s', async (sold) => {
+		quantitySold = sold;
+		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
+		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('valid quantity sold') });
 		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
 	});
 });

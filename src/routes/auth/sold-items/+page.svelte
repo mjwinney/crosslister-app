@@ -289,7 +289,7 @@
 						</div>
 
 						<div class="col-right sold-details">
-							<table class="auth-table auth-table-compact">
+							<table class="auth-table auth-table-compact costs-table">
 								<tbody>
 									<tr>
 										<td>Purchase Price:</td>
@@ -323,7 +323,7 @@
 									</tr>
 								</tbody>
 							</table>
-							<table class="auth-table auth-table-compact">
+							<table class="auth-table auth-table-compact summary-table">
 								<tbody>
 									<tr>
 										<td>Profit:</td>
@@ -338,6 +338,7 @@
 										</td>
 									</tr>
 									<tr><td>Time To Sell:</td><td>{getDayDifference(order.StartTime, order.EndTime)}</td></tr>
+									<tr><td>Relisted (app-tracked):</td><td>{formatIsoToMonDDYYYY(order.Metadata?.relist?.lastAttemptAt) || 'Unknown'}</td></tr>
 									{#if hasReturn(order)}
 										<tr class="return-row">
 											<td colspan="2">
@@ -436,6 +437,9 @@
 	.sold-details { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.75rem; align-items: flex-start; }
 	.sold-details .auth-table { width: auto; max-width: 100%; }
 	.sold-details .auth-table td:first-child { white-space: nowrap; }
+	/* Fixed value column widths keep the tables aligned across rows, whatever their content */
+	.sold-details .costs-table td:last-child { width: 15rem; }
+	.sold-details .summary-table td:last-child:not([colspan]) { width: 8rem; }
 	.purchase-price-input { width: 7rem; max-width: 100%; }
 	.sold-details .auth-table tbody tr { transition: background-color 180ms ease; }
 	.item-row:hover .sold-details .auth-table tbody tr { background: var(--auth-surface-hover); }

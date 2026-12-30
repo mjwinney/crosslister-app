@@ -129,6 +129,10 @@ function relistBlockedReason(listing: Listing): string | null {
 		reasons.push('Listings with variations cannot be relisted.');
 	} else {
 		const available = listing.items?.map((item) => item.itemTerms?.availability?.quantityAvailable);
+		const sold = listing.items?.map((item) => item.itemTerms?.availability?.quantitySold);
+		if (sold?.some((value) => typeof value === 'number' && value > 0)) {
+			reasons.push('Listings that have already sold cannot be relisted.');
+		}
 		if (available?.length && available.every((value) => typeof value === 'number')) {
 			const total = available.reduce<number>((sum, value) => sum + (value ?? 0), 0);
 			if (total !== 1) reasons.push(`Only listings with 1 available item can be relisted (this one has ${total}).`);

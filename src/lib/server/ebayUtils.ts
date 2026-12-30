@@ -1865,6 +1865,28 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     const ebayItem = itemData.data.GetItemResponse.Item;
     console.log(`relistEbayItemsWithPriceChange: ebayItem=${JSON.stringify(ebayItem)}`);
 
+    const listingStatus = ebayItem.SellingStatus?.ListingStatus;
+    if (listingStatus !== 'Active') {
+        return {
+            status: 400,
+            message: `Listing ${itemId} was not relisted: its eBay status is ${listingStatus || 'unknown'}, not Active`
+        };
+    }
+    if (String(ebayItem.SellingStatus?.ListingOnHold) === 'true' || String(ebayItem.SellingStatus?.AdminEnded) === 'true') {
+        return { status: 400, message: `Listing ${itemId} was not relisted: it is on hold or administratively ended` };
+    }
+
+    const quantitySoldValue = ebayItem.SellingStatus?.QuantitySold;
+    const quantitySold = typeof quantitySoldValue === 'string' && /^\d+$/.test(quantitySoldValue)
+        ? Number(quantitySoldValue)
+        : typeof quantitySoldValue === 'number' ? quantitySoldValue : NaN;
+    if (!Number.isSafeInteger(quantitySold) || quantitySold < 0) {
+        return { status: 400, message: `Listing ${itemId} was not relisted: eBay did not provide a valid quantity sold` };
+    }
+    if (quantitySold > 0) {
+        return { status: 400, message: `Listing ${itemId} was not relisted: it has already sold` };
+    }
+
     const currentPrice = Number(ebayItem.SellingStatus.CurrentPrice);
     console.log(`relistEbayItemsWithPriceChange: currentPrice=${currentPrice}`);
     if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
