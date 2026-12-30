@@ -5,6 +5,8 @@ import { XMLParser } from "fast-xml-parser";
 import { da } from "date-fns/locale";
 import { MAX_DISCOUNT_PERCENT, nextDiscountPrice, validateRelistDiscount } from "$lib/relistDiscount";
 import { fetchListingSearchPage, type ListingCursor, type ListingSearchItem, type ListingSearchPage } from './ebayListingSearch';
+import { buildCreateListingInput } from './ebayCreateListing';
+import { createHash } from 'node:crypto';
 
 interface Success<T> {
     status: 'success';
@@ -25,46 +27,6 @@ interface EbayTokens {
 // Combine them into a discriminated union
 type Result<T> = Success<T> | Failure;
 
-
-export function escapeXml(value: any): string {
-    if (value === null || value === undefined) {
-        return '';
-    }
-
-    return String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&apos;');
-}
-
-function xmlNode(name: string, value: any): string {
-    if (
-        value === undefined ||
-        value === null ||
-        value === ''
-    ) {
-        return '';
-    }
-
-    return `<${name}>${escapeXml(value)}</${name}>`;
-}
-
-function xmlAmountNode(
-    name: string,
-    value: any,
-    currency = 'USD'
-): string {
-    if (
-        value === undefined ||
-        value === null
-    ) {
-        return '';
-    }
-
-    return `<${name} currencyID="${currency}">${value}</${name}>`;
-}
 
 // Helper to safely get ItemID whether Transaction is an object or array
 function getItemIdFromTransaction(transaction: any): string | null {
@@ -1620,7 +1582,7 @@ export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fro
     }
 }
 
-export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSelector: string[]): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
+export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSelector: string[], parserOptions: { parseTagValue?: boolean } = {}): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
     // console.log(`getMyEbayItem called, using access token: ${locals.ebayAccessToken} and ItemID: ${ItemID}`);
 
     const headers = {
@@ -1664,7 +1626,7 @@ export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSe
 
         if (response.ok) {
             // Initialize the parser
-            const parser = new XMLParser();
+            const parser = new XMLParser(parserOptions);
             const jsonData = parser.parse(data);
             // console.log(`getMyEbayItem data: ${JSON.stringify(jsonData)}`);
             // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
@@ -1727,583 +1689,58 @@ export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSe
     }
 }
 
-export function mapGetItemToAddItem(source: any) {
-    const item: any = {};
+type AddResult = { ok: true; newItemId: string } | { ok: false; message: string };
 
-    // Core
-    item.Title = source.Title;
-    item.Description = source.Description;
+export async function addEbayItem(locals: App.Locals, input: Record<string, unknown>): Promise<AddResult> {
+    console.log('addEbayItem: createListing request');
 
-    item.AutoPay = source.AutoPay;
-    item.BuyerResponsibleForShipping =
-        source.BuyerResponsibleForShipping;
-
-    item.ConditionID = source.ConditionID;
-
-    if (source.ConditionDescription) {
-        item.ConditionDescription =
-            source.ConditionDescription;
-    }
-
-    item.Country = source.Country;
-    item.Currency = source.Currency;
-
-    item.DispatchTimeMax =
-        source.DispatchTimeMax;
-
-    item.ListingDuration =
-        source.ListingDuration;
-
-    item.ListingType =
-        source.ListingType;
-
-    item.Location =
-        source.Location;
-
-    item.PostalCode =
-        source.PostalCode;
-
-    item.PrivateListing =
-        source.PrivateListing;
-
-    item.Quantity =
-        source.Quantity;
-
-    item.Site =
-        source.Site;
-
-    item.StartPrice =
-        source.StartPrice;
-
-    // Category
-
-    if (source.PrimaryCategory) {
-        item.PrimaryCategory = {
-            CategoryID:
-                source.PrimaryCategory.CategoryID
-        };
-    }
-
-    if (source.SecondaryCategory) {
-        item.SecondaryCategory = {
-            CategoryID:
-                source.SecondaryCategory.CategoryID
-        };
-    }
-
-    // Best Offer
-
-    if (source.BestOfferDetails) {
-        item.BestOfferDetails = {
-            BestOfferEnabled:
-                source.BestOfferDetails.BestOfferEnabled
-        };
-    }
-
-    // Product Details
-
-    if (source.ProductListingDetails) {
-        item.ProductListingDetails = {
-            ...source.ProductListingDetails
-        };
-    }
-
-    // Store Categories
-
-    if (source.Storefront) {
-        item.Storefront = {
-            ...source.Storefront
-        };
-    }
-
-    // Seller Profiles (VERY IMPORTANT)
-
-    if (source.SellerProfiles) {
-        item.SellerProfiles = {
-            ...source.SellerProfiles
-        };
-    }
-
-    // Return Policy
-
-    if (source.ReturnPolicy) {
-        item.ReturnPolicy = {
-            ...source.ReturnPolicy
-        };
-    }
-
-    // Shipping
-
-    if (source.ShippingDetails) {
-        item.ShippingDetails = {
-            ...source.ShippingDetails
-        };
-    }
-
-    if (source.ShippingPackageDetails) {
-        item.ShippingPackageDetails = {
-            ...source.ShippingPackageDetails
-        };
-    }
-
-    if (source.ShipToLocations) {
-        item.ShipToLocations =
-            source.ShipToLocations;
-    }
-
-    // Pictures
-
-    if (source.PictureDetails) {
-        item.PictureDetails = {
-            GalleryType:
-                source.PictureDetails.GalleryType,
-            PictureURL:
-                source.PictureDetails.PictureURL
-        };
-    }
-
-    // Item Specifics
-
-    if (
-        source.ItemSpecifics &&
-        source.ItemSpecifics.NameValueList
-    ) {
-        item.ItemSpecifics = {
-            NameValueList:
-                source.ItemSpecifics.NameValueList
-        };
-    }
-
-    // Compatibility
-
-    if (source.ItemCompatibilityList) {
-        item.ItemCompatibilityList =
-            source.ItemCompatibilityList;
-    }
-
-    // SKU
-
-    if (source.SKU) {
-        item.SKU = source.SKU;
-    }
-
-    // Subtitle
-
-    if (source.SubTitle) {
-        item.SubTitle =
-            source.SubTitle;
-    }
-
-    // Payment Methods (legacy)
-
-    if (source.PaymentMethods) {
-        item.PaymentMethods =
-            Array.isArray(source.PaymentMethods)
-                ? source.PaymentMethods
-                : [source.PaymentMethods];
-    }
-
-    if (source.PayPalEmailAddress) {
-        item.PayPalEmailAddress =
-            source.PayPalEmailAddress;
-    }
-
-    // Listing Details
-
-    if (source.ListingDetails) {
-
-        const listingDetails: any = {};
-
-        if (
-            source.ListingDetails
-                .BestOfferAutoAcceptPrice
-        ) {
-            listingDetails
-                .BestOfferAutoAcceptPrice =
-                source.ListingDetails
-                    .BestOfferAutoAcceptPrice;
+    // Keep the success selection minimal: an invalid field would fail the request after the original has ended.
+    const query = `mutation CreateListing($input: CreateListingInput!) {
+        createListing(input: $input) {
+            __typename
+            ... on CreateListingSuccess { listing { listingId } }
+            ... on CreateListingValidationError { errorCode errorMessage violations { inputPath violationCode violationDescription } }
         }
-
-        if (
-            source.ListingDetails
-                .MinimumBestOfferPrice
-        ) {
-            listingDetails
-                .MinimumBestOfferPrice =
-                source.ListingDetails
-                    .MinimumBestOfferPrice;
-        }
-
-        if (
-            Object.keys(listingDetails)
-                .length > 0
-        ) {
-            item.ListingDetails =
-                listingDetails;
-        }
-    }
-
-    // Quantity Restrictions
-
-    if (
-        source.QuantityRestrictionPerBuyer
-    ) {
-        item.QuantityRestrictionPerBuyer =
-            source.QuantityRestrictionPerBuyer;
-    }
-
-    // VAT
-
-    if (source.VATDetails) {
-        item.VATDetails = {
-            ...source.VATDetails
-        };
-    }
-
-    // Charity
-
-    if (source.Charity) {
-        item.Charity = {
-            ...source.Charity
-        };
-    }
-
-    // Regulatory
-
-    if (source.Regulatory) {
-        item.Regulatory = {
-            ...source.Regulatory
-        };
-    }
-
-    // Video
-
-    if (source.VideoDetails) {
-        item.VideoDetails = {
-            ...source.VideoDetails
-        };
-    }
-
-    // Vehicle Listings
-
-    if (source.VIN) {
-        item.VIN = source.VIN;
-    }
-
-    if (source.VRM) {
-        item.VRM = source.VRM;
-    }
-
-    // Variations
-
-    if (source.Variations) {
-        item.Variations = {
-            ...source.Variations
-        };
-    }
-
-    return item;
-}
-
-// fast-xml-parser returns a lone child element as an object, not an array
-function toArray<T>(value: T | T[] | undefined | null): T[] {
-    if (value === undefined || value === null) return [];
-    return Array.isArray(value) ? value : [value];
-}
-
-function buildCategory(name: string, category: any): string {
-
-    if (!category?.CategoryID) {
-        return '';
-    }
-
-    return `<${name}><CategoryID>${category.CategoryID}</CategoryID></${name}>`;
-}
-
-function buildProductListingDetails(details: any): string {
-
-    if (!details) {
-        return '';
-    }
-
-    const brand = details.BrandMPN?.Brand;
-    const mpn = details.BrandMPN?.MPN;
-    const brandMpn = brand && mpn
-        ? `<BrandMPN>${xmlNode('Brand', brand)}${xmlNode('MPN', mpn)}</BrandMPN>`
-        : '';
-
-    return `
-<ProductListingDetails>
-    ${brandMpn}
-    ${xmlNode('UPC', details.UPC)}
-    ${xmlNode('EAN', details.EAN)}
-    ${xmlNode('ISBN', details.ISBN)}
-</ProductListingDetails>`;
-}
-
-function buildPictureDetails(pictureDetails: any): string {
-
-    if (!pictureDetails) {
-        return '';
-    }
-
-    const urls = toArray<string>(pictureDetails.PictureURL);
-
-    return `
-<PictureDetails>
-    ${xmlNode('GalleryType',pictureDetails.GalleryType)}
-    ${urls
-        .map(
-            (url: string) =>
-                `<PictureURL>${escapeXml(url)}</PictureURL>`
-        ).join('')}
-</PictureDetails>`;
-}
-
-function buildItemSpecifics(itemSpecifics: any): string {
-
-    const specifics = toArray<any>(itemSpecifics?.NameValueList);
-
-    if (!specifics.length) {
-        return '';
-    }
-
-    return `
-<ItemSpecifics>
-    ${specifics.map((specific: any) => {
-        const values = Array.isArray(specific.Value) ? specific.Value : [specific.Value];
-
-        return `
-    <NameValueList>
-        <Name>${escapeXml(specific.Name)}</Name>
-        ${values
-            .map(
-                (value: string) =>
-                    `<Value>${escapeXml(value)}</Value>`
-            ).join('')}
-    </NameValueList>`;
-    }).join('')}
-</ItemSpecifics>`;
-}
-
-function buildReturnPolicy(policy: any): string {
-
-    if (!policy) {
-        return '';
-    }
-
-    return `
-<ReturnPolicy>
-    ${xmlNode('RefundOption', policy.RefundOption)}
-    ${xmlNode('ReturnsAcceptedOption', policy.ReturnsAcceptedOption)}
-    ${xmlNode('ReturnsWithinOption', policy.ReturnsWithinOption)}
-    ${xmlNode('ShippingCostPaidByOption', policy.ShippingCostPaidByOption)}
-    ${xmlNode('InternationalRefundOption', policy.InternationalRefundOption)}
-    ${xmlNode('InternationalReturnsAcceptedOption', policy.InternationalReturnsAcceptedOption)}
-    ${xmlNode('InternationalReturnsWithinOption', policy.InternationalReturnsWithinOption)}
-    ${xmlNode('InternationalShippingCostPaidByOption', policy.InternationalShippingCostPaidByOption)}
-</ReturnPolicy>`;
-}
-
-function buildShippingDetails(shipping: any, currency = 'USD'): string {
-
-    if (!shipping) {
-        return '';
-    }
-
-    return `
-<ShippingDetails>
-    ${xmlNode('ShippingType', shipping.ShippingType)}
-    ${xmlNode('GlobalShipping', shipping.GlobalShipping)}
-    ${xmlNode('PromotionalShippingDiscount', shipping.PromotionalShippingDiscount)}
-
-    ${toArray<any>(shipping.ShippingServiceOptions)
-            .map(
-                (service: any) => `
-<ShippingServiceOptions>
-    ${xmlNode('ShippingService', service.ShippingService)}
-    ${xmlNode('ShippingServicePriority', service.ShippingServicePriority)}
-    ${xmlNode('FreeShipping', service.FreeShipping)}
-    ${xmlAmountNode('ShippingServiceCost', service.ShippingServiceCost, currency)}
-    ${xmlAmountNode('ShippingServiceAdditionalCost', service.ShippingServiceAdditionalCost, currency)}
-</ShippingServiceOptions>`).join('') || ''
-    }
-    ${toArray<any>(shipping.InternationalShippingServiceOption)
-        .map(
-            (service: any) => `
-<InternationalShippingServiceOption>
-    ${xmlNode('ShippingService', service.ShippingService)}
-    ${xmlNode('ShippingServicePriority', service.ShippingServicePriority)}
-    ${xmlAmountNode('ShippingServiceCost', service.ShippingServiceCost, currency)}
-</InternationalShippingServiceOption>`).join('') || ''
-    }
-</ShippingDetails>`;
-}
-
-function buildShippingPackageDetails(details: any): string {
-
-    if (!details) {
-        return '';
-    }
-
-    return `
-<ShippingPackageDetails>
-    ${xmlNode('PackageDepth', details.PackageDepth)}
-    ${xmlNode('PackageLength', details.PackageLength)}
-    ${xmlNode('PackageWidth', details.PackageWidth)}
-    ${xmlNode('ShippingIrregular', details.ShippingIrregular)}
-    ${xmlNode('ShippingPackage', details.ShippingPackage)}
-    ${xmlNode('WeightMajor', details.WeightMajor)}
-    ${xmlNode('WeightMinor', details.WeightMinor)}
-</ShippingPackageDetails>`;
-}
-
-function buildSellerProfiles(profiles: any): string {
-
-    if (!profiles) {
-        return '';
-    }
-
-    return `
-<SellerProfiles>
-    ${
-        profiles.SellerPaymentProfile? `
-<SellerPaymentProfile>
-    ${xmlNode('PaymentProfileID', profiles.SellerPaymentProfile.PaymentProfileID)}
-</SellerPaymentProfile>
-`
-        : ''
-    }
-    ${
-        profiles.SellerReturnProfile? `
-<SellerReturnProfile>
-    ${xmlNode('ReturnProfileID', profiles.SellerReturnProfile.ReturnProfileID)}
-</SellerReturnProfile>
-`
-            : ''
-    }
-    ${
-        profiles.SellerShippingProfile? `
-<SellerShippingProfile>
-    ${xmlNode('ShippingProfileID', profiles.SellerShippingProfile.ShippingProfileID)}
-</SellerShippingProfile>
-`
-            : ''
-    }
-</SellerProfiles>`;
-}
-
-export function buildAddItemXml(ebayAuthToken: string, item: any): string {
-
-    const currency =
-        item.Currency || 'USD';
-
-    return `<?xml version="1.0" encoding="utf-8"?>
-<AddItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-
-    <RequesterCredentials>
-        <eBayAuthToken>${escapeXml(ebayAuthToken)}</eBayAuthToken>
-    </RequesterCredentials>
-    <ErrorLanguage>en_US</ErrorLanguage>
-    <WarningLevel>High</WarningLevel>
-    <Item>
-        ${xmlNode('Title', item.Title)}
-        ${xmlNode('Description', item.Description)}
-        ${xmlNode('AutoPay', item.AutoPay)}
-        ${xmlNode('ConditionID', item.ConditionID)}
-        ${xmlNode('ConditionDescription', item.ConditionDescription)}
-        ${xmlNode('Country', item.Country)}
-        ${xmlNode('Currency', currency)}
-        ${xmlNode('DispatchTimeMax', item.DispatchTimeMax)}
-        ${xmlNode('ListingDuration', item.ListingDuration)}
-        ${xmlNode('ListingType', item.ListingType)}
-        ${xmlNode('Location', item.Location)}
-        ${xmlNode('PostalCode', item.PostalCode)}
-        ${xmlNode('PrivateListing', item.PrivateListing)}
-        ${xmlNode('Quantity',item.Quantity)}
-        ${xmlNode('Site', item.Site)}
-        ${xmlAmountNode('StartPrice', item.StartPrice, currency)}
-        ${xmlNode('SKU', item.SKU)}
-        ${xmlNode('SubTitle', item.SubTitle)}
-        ${buildCategory('PrimaryCategory', item.PrimaryCategory)}
-        ${buildCategory('SecondaryCategory', item.SecondaryCategory)}
-        ${item.BestOfferDetails?.BestOfferEnabled? `<BestOfferDetails><BestOfferEnabled>true</BestOfferEnabled></BestOfferDetails>` : ''}
-        ${buildProductListingDetails(item.ProductListingDetails)}
-        ${buildPictureDetails(item.PictureDetails)}
-        ${buildItemSpecifics(item.ItemSpecifics)}
-        ${buildReturnPolicy(item.ReturnPolicy)}
-        ${buildShippingDetails(item.ShippingDetails, currency)}
-        ${buildShippingPackageDetails(item.ShippingPackageDetails)}
-        ${buildSellerProfiles(item.SellerProfiles)}
-    </Item>
-</AddItemRequest>`;
-}
-
-export async function addEbayItem(locals: App.Locals, xmlBody: any): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
-    console.log('addEbayItem: called');
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'AddItem',
-    };
-
-    console.log('ebayUtils: addEbayItem headers:', JSON.stringify(headers));
-    
+    }`;
     try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
+        const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT || 'https://graphqlapi.ebay.com/graphql', {
             method: 'POST',
-            headers: headers,
-            body: xmlBody
+            headers: { Authorization: `Bearer ${locals.ebayAccessToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query, variables: { input } })
         });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser();
-            const jsonData = parser.parse(data);
-            console.log(`addEbayItem: AddItem data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            if (!jsonData.AddItemResponse?.Ack) {
-                console.log('No items found in the response.');
-                return {
-                    status: response.status,
-                    data: jsonData
-                };
-            }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            console.log(`ebayUtils: addEbayItem data: ${JSON.stringify(data)}`);
-            // console.log(`ebayUtils: addEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: data
-            };
+        const text = await response.text();
+        if (!response.ok) {
+            console.error('eBay createListing request failed:', response.status, text);
+            return { ok: false, message: `eBay createListing returned HTTP ${response.status}${text ? `: ${text.slice(0, 1000)}` : ''}` };
         }
+        const body: unknown = JSON.parse(text);
+        const errors = isRecord(body) && Array.isArray(body.errors) ? body.errors : [];
+        const result = isRecord(body) && isRecord(body.data) ? body.data.createListing : undefined;
+        if (errors.length || !isRecord(result)) {
+            const messages = errors.flatMap((entry: unknown) =>
+                isRecord(entry) && typeof entry.message === 'string' ? [entry.message] : []);
+            console.error('eBay createListing returned GraphQL errors or an incomplete response:', messages);
+            return { ok: false, message: `eBay createListing returned errors or an incomplete response${messages.length ? `: ${messages.join('; ')}` : ''}` };
+        }
+        if (result.__typename === 'CreateListingValidationError') {
+            const violations = (Array.isArray(result.violations) ? result.violations : []).filter(isRecord)
+                .map((violation) => [violation.violationCode, violation.inputPath, violation.violationDescription]
+                    .filter(Boolean).join(' '));
+            const message = `eBay createListing validation failed: ${[result.errorCode, result.errorMessage, ...violations].filter(Boolean).join('; ')}`;
+            console.error(message);
+            return { ok: false, message };
+        }
+        const newItemId = result.__typename === 'CreateListingSuccess' && isRecord(result.listing) ? result.listing.listingId : undefined;
+        if (typeof newItemId !== 'string' || !newItemId) {
+            console.error('eBay createListing returned an unconfirmed outcome');
+            return { ok: false, message: 'eBay createListing returned an unconfirmed outcome' };
+        }
+        console.log(`addEbayItem: createListing succeeded, listingId=${newItemId}`);
+        return { ok: true, newItemId };
     } catch (error) {
-        console.error('Error addEbayItem:', error);
-        return {
-            status: 500,
-            message: error instanceof Error ? error.message : String(error),
-            transportError: true
-        };
+        console.error('eBay createListing request failed:', error);
+        return { ok: false, message: `eBay createListing request failed: ${error instanceof Error ? error.message : String(error)}` };
     }
-
-
-    return {
-        status: 200,
-        data: { xmlBody }
-    };
 }
 
 type DelistResult = { ok: true } | { ok: false; message: string; requiresManualReview?: true };
@@ -2323,7 +1760,7 @@ export async function delistEbayItem(locals: App.Locals, itemId: string): Promis
         }
     }`;
     try {
-        const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT, {
+        const response = await fetch(env.EBAY_GRAPHQL_ENDPOINT || 'https://graphqlapi.ebay.com/graphql', {
             method: 'POST',
             headers: { Authorization: `Bearer ${locals.ebayAccessToken}`, 'Content-Type': 'application/json' },
             body: JSON.stringify({ query, variables: { input: {
@@ -2380,18 +1817,17 @@ export type RelistDiscountOptions = {
     lastPrice?: number | null;
 };
 
-function describeRelistEbayFailure(
-    operation: 'GetItem' | 'AddItem',
+function describeGetItemFailure(
     result: { status: number; data: any } | { status: number; message: string; transportError?: true }
 ): string {
     if ('message' in result && result.transportError) {
-        return `${operation} request failed: ${result.message}`;
+        return `GetItem request failed: ${result.message}`;
     }
-    const response = 'data' in result ? result.data?.[`${operation}Response`] : undefined;
+    const response = 'data' in result ? result.data?.GetItemResponse : undefined;
     const details = 'message' in result
         ? result.message
         : JSON.stringify({ Ack: response?.Ack, Errors: response?.Errors });
-    return `${operation} failed (HTTP ${result.status}): ${details && details !== '{}' ? details : 'no error details returned'}`;
+    return `GetItem failed (HTTP ${result.status}): ${details && details !== '{}' ? details : 'no error details returned'}`;
 }
 
 // `discountPercent` is a whole-number discount (0 = unchanged price); with `discount` it is applied to the live price but never below the floor.
@@ -2415,13 +1851,14 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     }
 
     // Fetch the live listing first so its current details and price are the basis for the replacement.
-    const itemData = await getMyEbayItem(locals, itemId, []);
+    // Values are copied into the replacement, so keep them as text (leading zeros matter).
+    const itemData = await getMyEbayItem(locals, itemId, [], { parseTagValue: false });
 
     if (!('data' in itemData) || itemData.status !== 200 || !itemData.data.GetItemResponse?.Item) {
         console.error('Failed to fetch item details from eBay API');
         return {
             status: 400,
-            message: describeRelistEbayFailure('GetItem', itemData)
+            message: describeGetItemFailure(itemData)
         };
     }
 
@@ -2450,12 +1887,13 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     }
     console.log(`relistEbayItemsWithPriceChange: newPrice=${newPrice} basePrice=${basePrice}`);
 
-    // Convert the fetched eBay listing to an AddItem payload and apply the chosen price.
-    const clonedItem = mapGetItemToAddItem(ebayItem);
+    // Build the replacement before ending anything, so listings that cannot be copied stay live.
+    const idempotencyKey = createHash('md5').update(`${locals.session?.userId}:${itemId}`).digest('hex');
+    const replacement = buildCreateListingInput(ebayItem, newPrice, idempotencyKey);
+    if (!replacement.ok) {
+        return { status: 400, message: `Listing ${itemId} was not relisted and is still live: ${replacement.message}` };
+    }
 
-    clonedItem.StartPrice = newPrice;
-
-    const addItemRequest = buildAddItemXml(locals.ebayAccessToken as string, clonedItem);
     const delistResult = await delistEbayItem(locals, itemId);
     if (!delistResult.ok) {
         if (delistResult.requiresManualReview) {
@@ -2468,28 +1906,17 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
         return { status: 400, message: delistResult.message };
     }
 
-    const addItemResult = await addEbayItem(locals, addItemRequest);
-
-    if (addItemResult.status !== 200 || !('data' in addItemResult)) {
-        console.error('Failed to add item to eBay API');
+    const addResult = await addEbayItem(locals, replacement.input);
+    if (!addResult.ok) {
         return {
             status: 400,
-            message: `Original listing ${itemId} was ended; replacement was not confirmed. Check eBay before retrying. ${describeRelistEbayFailure('AddItem', addItemResult)}`,
+            message: `Original listing ${itemId} was ended; replacement was not confirmed. Check eBay before retrying. ${addResult.message}`,
             requiresManualReview: true
         };
     }
-
-    const addItemResponse = addItemResult.data?.AddItemResponse;
-    const newItemId = addItemResponse?.ItemID ? String(addItemResponse.ItemID) : '';
-    if (!['Success', 'Warning'].includes(addItemResponse?.Ack) || !newItemId) {
-        console.error(`relistEbayItemsWithPriceChange: AddItem failed, Ack=${addItemResponse?.Ack} Errors=${JSON.stringify(addItemResponse?.Errors)}`);
-        return {
-            status: 400,
-            message: `Original listing ${itemId} was ended; replacement was not confirmed. Check eBay before retrying. ${describeRelistEbayFailure('AddItem', addItemResult)}`,
-            requiresManualReview: true
-        };
-    }
-    const startTime = addItemResponse.StartTime ? new Date(addItemResponse.StartTime) : undefined;
+    const { newItemId } = addResult;
+    // createListing does not return a start time.
+    const startTime = new Date();
 
     // Move database records to the newly created listing.
     let replaceStatus = await replaceEbayItemId(locals.session?.userId as string, itemId, newItemId, startTime, newPrice);
@@ -2501,8 +1928,6 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     if (!idSwapped) {
         console.error(`relistEbayItemsWithPriceChange: itemId swap ${itemId} -> ${newItemId} failed after retry`);
     }
-
-    console.log(`relistEbayItemsWithPriceChange: addItemResult=${JSON.stringify(addItemResult)}`);
 
     return {
         status: 200,

@@ -3,7 +3,9 @@ import { env } from '$env/dynamic/private';
 type Bucket = 'activeListings' | 'endedListings' | 'scheduledListings';
 type Amount = { original?: { value?: string | number | null } | null } | null;
 type Listing = {
+	__typename?: string;
 	listingId: string;
+	marketplace?: string | null;
 	sellerProduct?: {
 		title?: string | null;
 		description?: string | null;
@@ -17,7 +19,7 @@ type Listing = {
 	} | null;
 	items?: {
 		itemTerms?: {
-			availability?: { quantitySold?: number | null } | null;
+			availability?: { quantityAvailable?: number | null; quantitySold?: number | null } | null;
 			pricingTerms?: { fixedPrice?: Amount; auctionPrice?: { startingBidPrice?: Amount } | null } | null;
 		} | null;
 	}[] | null;
@@ -34,6 +36,7 @@ export type ListingSearchItem = {
 	ListingDetails: { StartTime?: string; EndTime?: string };
 	listingFormat?: string | null;
 	quantitySold: number | null;
+	relistBlockedReason: string | null;
 	Metadata?: unknown;
 };
 
@@ -78,6 +81,7 @@ function isOptionalActiveConditionError(error: NonNullable<SearchData['errors']>
 
 const LISTING_FIELDS = `
 	listingId
+	marketplace
 	sellerProduct {
 		title description images { ebayImageUrl order }
 		itemCondition { displayName } categories { primaryCategory { id name } }
@@ -85,7 +89,7 @@ const LISTING_FIELDS = `
 	listingTerms { listingFormat lifecycleTerms { startAt actualEndAt scheduledEndAt } }
 	items {
 		itemTerms {
-			availability { quantitySold }
+			availability { quantityAvailable quantitySold }
 			pricingTerms { fixedPrice { original { value } } auctionPrice { startingBidPrice { original { value } } } }
 		}
 	}`;
@@ -101,6 +105,7 @@ function queryFor(bucket: Bucket): string {
 					listings {
 						listingId
 						listing {
+							__typename
 							... on SingleSkuListing { ${LISTING_FIELDS} }
 							... on VariationListing { ${LISTING_FIELDS} }
 						}
@@ -111,6 +116,25 @@ function queryFor(bucket: Bucket): string {
 			}
 		}
 	}`;
+}
+
+// Mirrors the rules enforced by buildCreateListingInput. Data eBay omits is not treated as a failure,
+// because the relist itself checks the live listing again before ending it.
+function relistBlockedReason(listing: Listing): string | null {
+	const reasons: string[] = [];
+	const format = listing.listingTerms?.listingFormat;
+	if (format && format !== 'FIXED_PRICE') reasons.push('Only fixed price listings can be relisted.');
+	if (listing.marketplace && listing.marketplace !== 'EBAY_US') reasons.push('Only eBay US listings can be relisted.');
+	if (listing.__typename === 'VariationListing') {
+		reasons.push('Listings with variations cannot be relisted.');
+	} else {
+		const available = listing.items?.map((item) => item.itemTerms?.availability?.quantityAvailable);
+		if (available?.length && available.every((value) => typeof value === 'number')) {
+			const total = available.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+			if (total !== 1) reasons.push(`Only listings with 1 available item can be relisted (this one has ${total}).`);
+		}
+	}
+	return reasons.length ? reasons.join(' ') : null;
 }
 
 function mapListing(listing: Listing): ListingSearchItem {
@@ -140,7 +164,8 @@ function mapListing(listing: Listing): ListingSearchItem {
 			EndTime: listing.listingTerms?.lifecycleTerms?.actualEndAt ?? listing.listingTerms?.lifecycleTerms?.scheduledEndAt ?? undefined
 		},
 		listingFormat: listing.listingTerms?.listingFormat,
-		quantitySold
+		quantitySold,
+		relistBlockedReason: relistBlockedReason(listing)
 	};
 }
 

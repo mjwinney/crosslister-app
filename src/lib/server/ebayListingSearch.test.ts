@@ -26,6 +26,26 @@ afterEach(() => {
 });
 
 describe('eBay listing search', () => {
+	it.each([
+		['a single available fixed price US listing', {}, null],
+		['an auction', { listingTerms: { listingFormat: 'AUCTION' } }, 'Only fixed price listings can be relisted.'],
+		['a non-US listing', { marketplace: 'EBAY_GB' }, 'Only eBay US listings can be relisted.'],
+		['a variation listing', { __typename: 'VariationListing' }, 'Listings with variations cannot be relisted.'],
+		['more than one available item', { items: [{ itemTerms: { availability: { quantityAvailable: 3 } } }] },
+			'Only listings with 1 available item can be relisted (this one has 3).']
+	])('determines relist eligibility for %s', async (_name, overrides, reason) => {
+		const entry = listing('1', 0);
+		Object.assign(entry.listing, {
+			__typename: 'SingleSkuListing', marketplace: 'EBAY_US',
+			items: [{ itemTerms: { availability: { quantityAvailable: 1 } } }]
+		}, overrides);
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(searchPage('activeListings', [entry], 1, 1, null)));
+
+		const result = await fetchListingSearchPage(locals, 'activeListings', 20);
+
+		expect(result).toMatchObject({ ok: true, page: { items: [{ relistBlockedReason: reason }] } });
+	});
+
 	it('does not emit listing search traces', async () => {
 		const log = vi.spyOn(console, 'log').mockImplementation(() => {});
 		vi.stubGlobal('fetch', vi.fn()

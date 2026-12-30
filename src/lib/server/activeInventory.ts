@@ -13,6 +13,7 @@ type SnapshotItem = {
 	condition?: string;
 	category?: string;
 	description?: string;
+	relistBlockedReason?: string | null;
 	sortDate: Date | null;
 	dateMissing: boolean;
 	expiresAt?: Date;
@@ -32,6 +33,7 @@ type EbayActiveItem = {
 	Description?: string;
 	ShortDescription?: string;
 	ListingDetails?: { StartTime?: string };
+	relistBlockedReason?: string | null;
 	Metadata?: MetaDataModel;
 };
 
@@ -140,6 +142,7 @@ function normalizedSnapshotItem(userId: string, generation: string, item: EbayAc
 	const sortDate = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : null;
 	return {
 		userId, generation, itemId,
+		relistBlockedReason: item.relistBlockedReason ?? null,
 		sortDate,
 		dateMissing: sortDate === null,
 		expiresAt: new Date(Date.now() + OLD_SNAPSHOT_LIFETIME_MS)
@@ -361,6 +364,7 @@ export async function getActiveInventory(userId: string, page: number, sortOrder
 				condition: item.condition ?? details?.listingCondition,
 				category: item.category ?? details?.listingCategory,
 				description: item.description ?? details?.listingDescription ?? '',
+				relistBlockedReason: item.relistBlockedReason ?? null,
 				metadata: details ?? {}
 			};
 		});

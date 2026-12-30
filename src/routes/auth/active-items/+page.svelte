@@ -277,6 +277,10 @@
 	let relistSaving = $state<Record<string, boolean>>({});
 	let relistErrors = $state<Record<string, string>>({});
 
+	function isRelistBlocked(item: any): boolean {
+		return !!item.relistBlockedReason && !item.metadata?.relist?.enabled;
+	}
+
 	async function handleRelistToggle(item: any, checked: boolean, checkbox: HTMLInputElement) {
 		const itemId = String(item.itemId);
 		checkbox.checked = !!item.metadata?.relist?.enabled;
@@ -692,7 +696,22 @@
 										</ul>
 									</li>
 									<li>
-										<button class="dropdown-item submenu-trigger" type="button">Relist</button>
+										<!-- An existing schedule stays reachable so it can still be turned off. -->
+										<button
+											class="dropdown-item submenu-trigger"
+											class:relist-blocked={isRelistBlocked(item)}
+											type="button"
+											aria-disabled={isRelistBlocked(item)}
+											aria-describedby={item.relistBlockedReason ? `relist-blocked-${item.itemId}` : undefined}
+										>
+											<span class="relist-label">Relist</span>
+											{#if item.relistBlockedReason}
+												<span class="relist-warning" role="img" aria-label="Cannot relist">
+													&#9888;
+													<span id="relist-blocked-{item.itemId}" class="discount-tooltip" role="tooltip">{item.relistBlockedReason}</span>
+												</span>
+											{/if}
+										</button>
 										<ul class="dropdown-menu submenu-content relist-submenu">
 											<li class="dropdown-item relist-option">
 												<label class="flex items-center gap-2 m-0">
@@ -870,6 +889,15 @@
 	.discount-tooltip { position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 20; display: none; width: max-content; max-width: 14rem; padding: 0.35rem 0.55rem; border-radius: 6px; background: #1f2937; color: #fff; font-size: 0.78rem; line-height: 1.25; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25); pointer-events: none; }
 	.discount-tooltip::after { content: ''; position: absolute; left: 0.35rem; top: 100%; border: 6px solid transparent; border-top-color: #1f2937; }
 	.discount-warning:hover .discount-tooltip { display: block; }
+	.relist-blocked { cursor: not-allowed !important; }
+	.relist-blocked::before { visibility: hidden; }
+	.relist-blocked .relist-label { opacity: 0.45; }
+	.relist-blocked + .relist-submenu { display: none !important; }
+	.relist-warning { position: relative; margin-left: auto; padding-left: 0.5rem; line-height: 1; color: #d97706; cursor: help; }
+	.relist-warning .discount-tooltip { white-space: normal; text-align: left; }
+	.relist-warning:hover .discount-tooltip, .submenu-trigger:focus-visible .discount-tooltip { display: block; }
+	:global(.dropdown-menu.caret-left) .relist-warning .discount-tooltip { left: auto; right: 0; }
+	:global(.dropdown-menu.caret-left) .relist-warning .discount-tooltip::after { left: auto; right: 0; }
 
 	@media (max-width: 900px) {
 		.items-container { max-height: none; }
