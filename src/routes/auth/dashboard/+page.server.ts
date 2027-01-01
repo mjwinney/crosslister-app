@@ -1,5 +1,5 @@
 import { getCurrentWeekStats, getLast6MonthStats, getPreviousMonthStats, getPreviousWeekStats, getSold, StatusCodes, updateEbayToken, updateSold } from '$lib/server/DatabaseUtils';
-import { backfillItemTitles, getMyEbayItem, getMyEbayOrdersDates, getUser } from '$lib/server/ebayUtils';
+import { backfillItemTitles, getMyEbayOrdersDates, getUser } from '$lib/server/ebayUtils';
 import { resolveTimezone } from '$lib/timezones';
 import { error } from '@sveltejs/kit';
 import type { PageServerLoad } from './$types';

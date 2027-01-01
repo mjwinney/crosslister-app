@@ -1,5 +1,5 @@
 import { getCurrentWeekStats, getLast6MonthStats, getPoshmarkDaysInPastToScrape, getPoshmarkMetadataByPage, getPreviousMonthStats, getPreviousWeekStats, getSold } from '$lib/server/DatabaseUtils';
-import { getMyEbayItem, getMyEbayOrdersDates } from '$lib/server/ebayUtils';
+import { getMyEbayOrdersDates } from '$lib/server/ebayUtils';
 import type { PageServerLoad } from './$types';
 
 export const load: PageServerLoad = async ({ depends, request, locals }) => {

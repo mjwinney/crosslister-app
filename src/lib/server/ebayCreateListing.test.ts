@@ -1,39 +1,50 @@
 import { describe, expect, it } from 'vitest';
+import { sellerListing } from '../../test/sellerListing';
 import { buildCreateListingInput } from './ebayCreateListing';
+import type { SellerListing } from './ebaySellerListing';
 
-const item = {
-	Title: 'Shirt',
-	Description: 'Blue shirt',
-	ListingType: 'FixedPriceItem',
-	Site: 'US',
-	Quantity: '1',
-	SellingStatus: { CurrentPrice: '100', QuantitySold: '0' },
-	PrimaryCategory: { CategoryID: '123' },
-	Country: 'US',
-	PostalCode: '02134',
-	PictureDetails: { PictureURL: ['https://i.ebayimg.com/a.jpg', 'http://i.ebayimg.com/b.jpg'] },
-	ItemSpecifics: { NameValueList: { Name: 'Color', Value: 'Blue' } },
-	BestOfferDetails: { BestOfferEnabled: 'true' },
-	ListingDetails: { BestOfferAutoAcceptPrice: '90', MinimumBestOfferPrice: '60' },
-	DispatchTimeMax: '1',
-	ShippingDetails: {
-		ShippingType: 'Flat',
-		ShippingServiceOptions: { ShippingService: 'USPSPriority', ShippingServicePriority: '1', ShippingServiceCost: '7.5' },
-		ExcludeShipToLocation: ['PO Box', 'Africa', 'CA']
-	},
-	ReturnPolicy: { ReturnsAcceptedOption: 'ReturnsAccepted', ReturnsWithinOption: 'Days_30', ShippingCostPaidByOption: 'Buyer' },
-	ShippingPackageDetails: { ShippingPackage: 'USPSLargePack', WeightMajor: '1', WeightMinor: '4' }
-};
+const amount = (value: number) => ({ original: { value: String(value) } });
 
-function build(changes: Record<string, unknown> = {}, price = 90) {
-	return buildCreateListingInput({ ...item, ...changes }, price, 'a'.repeat(32));
+function inlineListing(): SellerListing {
+	const listing = sellerListing();
+	return {
+		...listing,
+		listingTerms: {
+			...listing.listingTerms,
+			bestOfferTerms: {
+				acceptBestOffer: true,
+				autoAcceptThresholdAmount: amount(90),
+				autoDeclineThresholdAmount: amount(60)
+			},
+			listingFulfillmentTerms: {
+				packageSpecifications: {
+					listingPackageType: 'USPS_LARGE_PACK',
+					listingUnitOfMeasure: 'ENGLISH',
+					packageWeight: { majorUnit: 1, minorUnit: 4 }
+				},
+				shippingTerms: {
+					handlingTimeDuration: 'DAYS_1',
+					marketplaceShippingOptions: { shippingCostType: 'FLAT' },
+					shippingServices: [
+						{ rank: 1, shippingService: { shippingServiceCode: 'USPSPriority' }, shippingCostAmount: amount(7.5) }
+					],
+					excludedShipToLocations: [{ sellerShippingRegion: 'PO_BOX' }, { continent: null, country: 'CA' }]
+				}
+			},
+			listingReturnTerms: {
+				domesticReturnTerms: { returnAccepted: true, returnDuration: 'DAYS_30', returnShipmentInvoicee: 'Buyer' }
+			}
+		}
+	};
+}
+
+function build(listing: SellerListing = inlineListing(), price = 90) {
+	return buildCreateListingInput(listing, price, 'a'.repeat(32));
 }
 
 describe('buildCreateListingInput', () => {
 	it('copies inline shipping and return settings and scales offer thresholds with the price', () => {
-		const result = build();
-
-		expect(result).toMatchObject({ ok: true, input: {
+		expect(build()).toMatchObject({ ok: true, input: {
 			product: {
 				aspects: [{ name: 'Color', values: ['Blue'] }],
 				imageUrls: ['https://i.ebayimg.com/a.jpg', 'https://i.ebayimg.com/b.jpg']
@@ -48,9 +59,7 @@ describe('buildCreateListingInput', () => {
 					shippingTerms: {
 						handlingTimeDuration: 'DAYS_1',
 						shippingServices: [{ shippingServiceCode: 'USPSPriority', rank: 1, shippingCost: 7.5 }],
-						excludedShipToLocations: [
-							{ sellerShippingRegion: 'PO_BOX' }, { continent: 'AFRICA' }, { country: 'CA' }
-						]
+						excludedShipToLocations: [{ sellerShippingRegion: 'PO_BOX' }, { country: 'CA' }]
 					}
 				}
 			}
@@ -58,11 +67,13 @@ describe('buildCreateListingInput', () => {
 	});
 
 	it('uses business policy IDs instead of inline settings when the listing has them', () => {
-		const result = build({ SellerProfiles: {
-			SellerPaymentProfile: { PaymentProfileID: '1' },
-			SellerReturnProfile: { ReturnProfileID: '2' },
-			SellerShippingProfile: { ShippingProfileID: '3' }
-		} });
+		const listing = inlineListing();
+		listing.listingTerms!.listingPaymentTerms = { businessPolicy: { businessPolicyId: '1' } };
+		listing.listingTerms!.listingReturnTerms!.businessPolicy = { businessPolicyId: '2' };
+		listing.listingTerms!.listingFulfillmentTerms!.shippingTerms!.shippingBusinessPolicy =
+			{ businessPolicy: { businessPolicyId: '3' } };
+
+		const result = build(listing);
 
 		if (!result.ok) throw new Error(result.message);
 		const terms = result.input.listingTerms as Record<string, unknown>;
@@ -72,15 +83,20 @@ describe('buildCreateListingInput', () => {
 		expect(terms.fulfillmentTerms).not.toHaveProperty('shippingTerms.shippingServices');
 	});
 
-	it.each([
-		['auctions', { ListingType: 'Chinese' }, 'fixed price'],
-		['multiple quantity', { Quantity: '2' }, '1 available item'],
-		['sold out listings', { SellingStatus: { CurrentPrice: '100', QuantitySold: '1' } }, '1 available item'],
-		['variations', { Variations: { Variation: {} } }, 'variations'],
-		['vehicle compatibility', { ItemCompatibilityList: { Compatibility: {} } }, 'compatibility'],
-		['unknown shipping locations', { ShipToLocations: 'Narnia' }, 'Narnia'],
-		['missing pictures', { PictureDetails: {} }, 'picture']
-	])('rejects %s', (_label, changes, message) => {
-		expect(build(changes)).toMatchObject({ ok: false, message: expect.stringContaining(message) });
+	it.each<[string, (listing: SellerListing) => void, string]>([
+		['auctions', (l) => { l.listingTerms!.listingFormat = 'AUCTION'; }, 'fixed price'],
+		['multiple quantity', (l) => { l.items![0].itemTerms!.availability!.quantityAvailable = 2; }, '1 available item'],
+		['variations', (l) => { l.__typename = 'VariationListing'; }, 'variations'],
+		['vehicle compatibility', (l) => { l.sellerProduct!.includesCompatibilities = true; }, 'compatibility'],
+		['regulatory data', (l) => { l.listingTerms!.regulatory = { repairIndexScore: 5 }; }, 'regulatory'],
+		['flat shipping without a cost', (l) => {
+			l.listingTerms!.listingFulfillmentTerms!.shippingTerms!.shippingServices![0].shippingCostAmount = null;
+		}, 'no flat shipping cost'],
+		['missing pictures', (l) => { l.sellerProduct!.images = []; }, 'picture']
+	])('rejects %s', (_label, change, message) => {
+		const listing = inlineListing();
+		change(listing);
+
+		expect(build(listing)).toMatchObject({ ok: false, message: expect.stringContaining(message) });
 	});
 });

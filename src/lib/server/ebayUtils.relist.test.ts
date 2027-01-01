@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clearTestMongo, startTestMongo, stopTestMongo } from '../../test/mongo';
+import { sellerListing, sellerListingsResponse } from '../../test/sellerListing';
 
 // replaceEbayItemId talks to the database, so use the in-memory server rather than a real one.
 await startTestMongo();
@@ -9,46 +10,53 @@ const locals = { ebayAccessToken: 'token', session: { userId: 'user-1' } } as un
 
 let livePrice: number | string;
 let liveTitle: string;
-let liveType: string;
-let descriptionXml: string;
+let liveFormat: string;
+let description: string;
 let listingStatus: string | null;
-let quantitySold: string | null;
-let quantity: string;
+let quantitySold: number | null;
+let quantity: number;
 let listingOnHold: boolean;
 let calls: { name: string; body: string }[];
-let getItemStatus: number;
+let sellerListingsStatus: number;
 let responses: Record<string, { body: string; status?: number }>;
 
 beforeEach(() => {
 	livePrice = 100;
 	liveTitle = 'Test item';
-	liveType = 'FixedPriceItem';
-	descriptionXml = '&lt;p&gt;Nice&lt;/p&gt;';
-	listingStatus = 'Active';
-	quantitySold = '0';
-	quantity = '1';
+	liveFormat = 'FIXED_PRICE';
+	description = '<p>Nice</p>';
+	listingStatus = 'ACTIVE';
+	quantitySold = 0;
+	quantity = 1;
 	listingOnHold = false;
-	getItemStatus = 200;
+	sellerListingsStatus = 200;
 	calls = [];
 	responses = {};
 
 	vi.stubGlobal(
 		'fetch',
 		vi.fn(async (_url: string, init: { headers: Record<string, string>; body: string }) => {
-			const name = init.headers['X-EBAY-API-CALL-NAME']
-				?? (init.body.includes('createListing(') ? 'createListing' : 'endListing');
+			const name = ['sellerListings', 'createListing', 'endListing']
+				.find((operation) => init.body.includes(`${operation}(`))!;
 			calls.push({ name, body: init.body });
 
 			if (responses[name]) {
 				return new Response(responses[name].body, { status: responses[name].status });
 			}
-			if (name === 'GetItem') {
-				const xml = `<GetItemResponse><Ack>Success</Ack><Item><Title>${liveTitle}</Title><SellingStatus><CurrentPrice currencyID="USD">${livePrice}</CurrentPrice>${listingStatus === null ? '' : `<ListingStatus>${listingStatus}</ListingStatus>`}${quantitySold === null ? '' : `<QuantitySold>${quantitySold}</QuantitySold>`}${listingOnHold ? '<ListingOnHold>true</ListingOnHold>' : ''}</SellingStatus>
-					<ListingType>${liveType}</ListingType><Site>US</Site><Quantity>${quantity}</Quantity><Description>${descriptionXml}</Description>
-					<PrimaryCategory><CategoryID>123</CategoryID></PrimaryCategory><Country>US</Country><PostalCode>02134</PostalCode>
-					<PictureDetails><PictureURL>https://i.ebayimg.com/a.jpg</PictureURL></PictureDetails>
-					<SellerProfiles><SellerShippingProfile><ShippingProfileID>55</ShippingProfileID></SellerShippingProfile></SellerProfiles></Item></GetItemResponse>`;
-				return new Response(xml, { status: getItemStatus });
+			if (name === 'sellerListings') {
+				const listing = sellerListing();
+				listing.sellerProduct.title = liveTitle;
+				listing.sellerProduct.description = description;
+				listing.listingTerms.listingFormat = liveFormat;
+				Object.assign(listing.listingTerms.lifecycleTerms, { listingStatus, onHold: listingOnHold });
+				Object.assign(listing.items[0].itemTerms.availability, { quantityAvailable: quantity, quantitySold });
+				listing.items[0].itemTerms.pricingTerms.fixedPrice.original.value = String(livePrice);
+				if (liveFormat === 'AUCTION') {
+					Object.assign(listing.items[0].itemTerms.pricingTerms, {
+						auctionPrice: { startingBidPrice: { original: { value: String(livePrice) } } }
+					});
+				}
+				return Response.json(sellerListingsResponse(listing), { status: sellerListingsStatus });
 			}
 			if (name === 'createListing') {
 				return Response.json({ data: { createListing: {
@@ -104,12 +112,12 @@ describe('relistEbayItemsWithPriceChange validation', () => {
 	});
 
 	it('fails without adding a listing when the live item cannot be fetched', async () => {
-		getItemStatus = 500;
+		sellerListingsStatus = 500;
 
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 5);
 
 		expect(result.status).toBe(400);
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
 	it.each([['0'], ['not-a-number']])('fails without adding a listing for a live price of %s', async (price) => {
@@ -118,61 +126,67 @@ describe('relistEbayItemsWithPriceChange validation', () => {
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 5);
 
 		expect(result.status).toBe(400);
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
-	it.each(['Ended', 'Completed', 'CustomCode', null])(
+	it.each(['ENDED', 'SCHEDULED', null])(
 		'does not end or recreate a listing with status %s',
 		async (status) => {
 			listingStatus = status;
 			const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
-			expect(result).toMatchObject({ status: 400, message: expect.stringContaining('not Active') });
-			expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+			expect(result).toMatchObject({ status: 400, message: expect.stringContaining('not ACTIVE') });
+			expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 		}
 	);
 
-	it.each(['1', '2'])('does not relist a listing with %s previously sold', async (sold) => {
+	it.each([1, 2])('does not relist a listing with %s previously sold', async (sold) => {
 		quantitySold = sold;
-		quantity = String(Number(sold) + 1);
+		quantity = sold + 1;
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
 		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('already sold') });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
 	it('does not relist a listing on hold', async () => {
 		listingOnHold = true;
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0))
 			.toMatchObject({ status: 400, message: expect.stringContaining('on hold') });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
 	it('does not relist an active listing without an available unit', async () => {
-		quantity = '0';
+		quantity = 0;
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0))
 			.toMatchObject({ status: 400, message: expect.stringContaining('1 available item') });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
-	it.each([null, '', '-1', 'invalid'])('does not relist when quantity sold is %s', async (sold) => {
+	it.each([null, -1, 1.5])('does not relist when quantity sold is %s', async (sold) => {
 		quantitySold = sold;
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
 		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('valid quantity sold') });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 });
 
 describe('relist eBay failure details', () => {
-	it('preserves GetItem errors returned with HTTP 200', async () => {
-		responses.GetItem = {
-			body: '<GetItemResponse><Ack>Failure</Ack><Errors><ErrorCode>123</ErrorCode><LongMessage>Unknown item.</LongMessage></Errors></GetItemResponse>'
-		};
+	it('preserves sellerListings errors returned with HTTP 200', async () => {
+		responses.sellerListings = { body: JSON.stringify({ errors: [{ message: 'Unknown item.' }] }) };
 
 		const result = await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
 
-		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('GetItem failed (HTTP 200)') });
-		if (!('message' in result)) throw new Error('Expected failure');
-		expect(result.message).toContain('Unknown item.');
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		expect(result).toMatchObject({ status: 400, message: expect.stringContaining('sellerListings returned errors: Unknown item.') });
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
+	});
+
+	it('does not copy a listing that eBay only partially returned', async () => {
+		responses.sellerListings = { body: JSON.stringify({
+			...sellerListingsResponse(sellerListing()), errors: [{ message: 'Field failed' }]
+		}) };
+
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0))
+			.toMatchObject({ status: 400, message: expect.stringContaining('Field failed') });
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings']);
 	});
 
 	it('keeps createListing validation details for the database', async () => {
@@ -204,19 +218,20 @@ describe('relist eBay failure details', () => {
 	});
 
 	it('leaves an unsupported listing live', async () => {
-		liveType = 'Chinese';
+		liveFormat = 'AUCTION';
 
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
 			status: 400,
 			message: expect.stringContaining('was not relisted and is still live: only fixed price')
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem']);
+		// The second lookup fetches auction data; nothing is ended or created.
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'sellerListings']);
 	});
 
 	it('preserves a network error and reports when no eBay details were returned', async () => {
 		vi.mocked(fetch).mockRejectedValueOnce(new Error('connection reset'));
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
-			message: 'GetItem request failed: connection reset'
+			message: 'sellerListings request failed: connection reset'
 		});
 
 	});
@@ -231,7 +246,7 @@ describe('relist eBay failure details', () => {
 			status: 400,
 			message: expect.stringContaining('INVALID_LISTING (CANNOT_END)')
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing']);
 	});
 
 	it('includes eBay validation descriptions and does not create a replacement', async () => {
@@ -245,7 +260,7 @@ describe('relist eBay failure details', () => {
 			status: 400,
 			message: 'eBay endListing validation failed: LSTNG_END_VALIDATION_ERROR (LSTNG_USER_NOT_SELLER): Unable to end listing.; Seller does not match.'
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+					expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing']);
 		const request = JSON.parse(calls[1].body);
 		expect(request.query).toContain('errorCode errorMessage violations { violationCode violationDescription }');
 	});
@@ -271,7 +286,7 @@ describe('relist eBay failure details', () => {
 			message: expect.stringContaining('GraphQL execution failed'),
 			requiresManualReview: true
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing']);
 	});
 
 	it('accepts an endListing warning before creating the replacement', async () => {
@@ -279,7 +294,7 @@ describe('relist eBay failure details', () => {
 			__typename: 'EndListingSuccess', listing: { listingId: 'item-1' }, warnings: [{ warningCode: 'WARNING' }]
 		} } }) };
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing', 'createListing']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing', 'createListing']);
 	});
 
 	it.each([
@@ -299,7 +314,7 @@ describe('relist eBay failure details', () => {
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({
 			status: 400, requiresManualReview: true
 		});
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing']);
 	});
 
 	it('sends the selected end reason and listing ID as GraphQL variables', async () => {
@@ -320,7 +335,7 @@ describe('relistEbayItemsWithPriceChange without discount options', () => {
 
 		expect(result).toMatchObject({ status: 200, data: { newItemId: '999', newPrice: 100 } });
 		expect(createPrice()).toBe(100);
-		expect(calls.map((call) => call.name)).toEqual(['GetItem', 'endListing', 'createListing']);
+		expect(calls.map((call) => call.name)).toEqual(['sellerListings', 'endListing', 'createListing']);
 		expect(createInput()).toMatchObject({
 			marketplace: 'EBAY_US',
 			inventoryTrackingBySku: false,
@@ -339,11 +354,10 @@ describe('relistEbayItemsWithPriceChange without discount options', () => {
 	});
 
 	it.each([
-		['CDATA', '<![CDATA[First line\nSecond line\n\nLast line]]>', 'First line<br>Second line<br><br>Last line'],
-		['XML character references', 'First line&#13;&#10;Second line&#10;Last line', 'First line<br>Second line<br>Last line'],
-		['HTML', '&lt;div&gt;First line&lt;br&gt;Second line&lt;/div&gt;\n&lt;p&gt;Last line&lt;/p&gt;', '<div>First line<br>Second line</div>\n<p>Last line</p>']
-	])('preserves %s description formatting in the replacement', async (_label, xml, expected) => {
-		descriptionXml = xml;
+		['plain text', 'First line\r\nSecond line\n\nLast line', 'First line<br>Second line<br><br>Last line'],
+		['HTML', '<div>First line<br>Second line</div>\n<p>Last line</p>', '<div>First line<br>Second line</div>\n<p>Last line</p>']
+	])('preserves %s description formatting in the replacement', async (_label, source, expected) => {
+		description = source;
 		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });
 		expect(createInput().product.description).toBe(expected);
 	});

@@ -153,7 +153,6 @@ export const GET: RequestHandler = async ({ request }) => {
                     accessTokenLast4: locals?.ebayAccessToken && locals.ebayAccessToken.length > 4
                         ? locals.ebayAccessToken.slice(-4)
                         : null,
-                    tradingApiHost: endpointHost(env.EBAY_TRADING_API_ENDPOINT),
                     graphqlApiHost: endpointHost(env.EBAY_GRAPHQL_ENDPOINT),
                     relistStatus,
                     requiresManualReview,

@@ -1,7 +1,7 @@
 import { json } from "@sveltejs/kit";
 import { env } from '$env/dynamic/private';
 import { type MetaDataModel, getEbayMetadata, StatusCodes, replaceEbayItemId, updateActiveEbayItem, updateEbayMetadata, updateEbayToken, type TransactionRecord, type TransactionLedger } from "./DatabaseUtils";
-import { XMLParser } from "fast-xml-parser";
+import { getMyEbayItem, listingEndTime, listingImageUrls, listingPrice } from './ebaySellerListing';
 import { da } from "date-fns/locale";
 import { MAX_DISCOUNT_PERCENT, nextDiscountPrice, validateRelistDiscount } from "$lib/relistDiscount";
 import { fetchListingSearchPage, type ListingCursor, type ListingSearchItem, type ListingSearchPage } from './ebayListingSearch';
@@ -395,14 +395,14 @@ function toSoldOrderView(order: FulfillmentOrder): SoldOrderView {
 // Fulfillment orders can omit a listing title, so look it up when the order has no title.
 async function fetchItemTitle(locals: App.Locals, itemId: string): Promise<string | undefined> {
     console.log(`fetchItemTitle called for itemId:${itemId}`);
-    const result = await getMyEbayItem(locals, itemId, ['Title']);
-    if (!('data' in result) || result.status !== 200) {
-        console.warn(`GetItem title lookup failed for itemId:${itemId} status:${'status' in result ? result.status : 'n/a'}`);
+    const result = await getMyEbayItem(locals, itemId);
+    if (!result.ok) {
+        console.warn(`Title lookup failed for itemId:${itemId} status:${result.status}`);
         return undefined;
     }
-    const title = result.data?.GetItemResponse?.Item?.Title;
-    if (!title) console.warn(`GetItem returned no title for itemId:${itemId}`);
-    return title ? String(title) : undefined;
+    const title = result.listing.sellerProduct?.title;
+    if (!title) console.warn(`eBay returned no title for itemId:${itemId}`);
+    return title || undefined;
 }
 
 const FULFILLMENT_PAGE_SIZE = 200;
@@ -930,15 +930,14 @@ function tradingList(bucket: 'ActiveList' | 'ScheduledList' | 'UnsoldList', page
 
 async function completeListingDetails(locals: App.Locals, item: ListingSearchItem, requireStart: boolean): Promise<boolean> {
     if ((requireStart && !item.ListingDetails.StartTime) || item.listingFormat === 'AUCTION') {
-        const result = await getMyEbayItem(locals, item.ItemID, ['ListingDetails', 'SellingStatus']);
-        if (result.status !== 200 || !('data' in result) || !result.data.GetItemResponse?.Item) {
+        const result = await getMyEbayItem(locals, item.ItemID);
+        if (!result.ok) {
             console.error('Unable to retrieve listing details for', item.ItemID);
             return false;
         }
-        const original = result.data.GetItemResponse.Item;
-        item.ListingDetails.StartTime = original.ListingDetails?.StartTime ?? item.ListingDetails.StartTime;
+        item.ListingDetails.StartTime = result.listing.listingTerms?.lifecycleTerms?.startAt ?? item.ListingDetails.StartTime;
         if (item.listingFormat === 'AUCTION') {
-            const price = original.SellingStatus?.CurrentPrice;
+            const price = listingPrice(result.listing);
             if (price == null) {
                 console.error('Unable to retrieve auction current price for', item.ItemID);
                 return false;
@@ -1240,7 +1239,7 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
                 console.error('Invalid order item structure, missing ItemID:', JSON.stringify(item));
                 return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
             }
-            return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails"]);
+            return getMyEbayItem(locals, itemId);
         });
 
         // Step 2: Await all promises in parallel
@@ -1250,11 +1249,10 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
         orders.forEach((item: any, index: number) => {
             const itemData = itemResults[index];
 
-            if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
-                const ebayItem = itemData.data.GetItemResponse.Item;
-                item.PictureURL = ebayItem.PictureDetails?.PictureURL?.[0];
-                item.StartTime = ebayItem.ListingDetails?.StartTime;
-                item.EndTime = ebayItem.ListingDetails?.EndTime;
+            if ('ok' in itemData && itemData.ok) {
+                item.PictureURL = listingImageUrls(itemData.listing)[0];
+                item.StartTime = itemData.listing.listingTerms?.lifecycleTerms?.startAt;
+                item.EndTime = listingEndTime(itemData.listing);
             }
         });
 
@@ -1280,7 +1278,7 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
                 const order = orders[index];
                 const itemResult = itemResults[index];
                 const financeResult = transactionResults[index];
-                const item = 'data' in itemResult ? itemResult.data?.GetItemResponse?.Item : undefined;
+                const listing = 'ok' in itemResult && itemResult.ok ? itemResult.listing : undefined;
                 const finance = 'data' in financeResult ? financeResult.data : undefined;
                 console.log('[eBay order trace]', JSON.stringify({
                     itemId: traceItemId,
@@ -1300,11 +1298,10 @@ export async function getMyEbayOrders(locals: App.Locals, page: number): Promise
                             }))
                     },
                     item: {
-                        status: itemResult.status,
-                        itemId: item?.ItemID,
-                        returnStatus: item?.ReturnStatus,
-                        startTime: item?.ListingDetails?.StartTime,
-                        endTime: item?.ListingDetails?.EndTime
+                        status: 'status' in itemResult ? itemResult.status : 200,
+                        itemId: listing?.listingId,
+                        startTime: listing?.listingTerms?.lifecycleTerms?.startAt,
+                        endTime: listing && listingEndTime(listing)
                     },
                     finance: {
                         status: financeResult.status,
@@ -1458,7 +1455,7 @@ export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fro
                 return Promise.resolve({ status: 500, message: 'Invalid order item structure' });
             }
             // console.log(`getMyEbayOrdersDates itemId: ${itemId}`);
-            return getMyEbayItem(locals, itemId, ["PictureDetails", "ListingDetails", "Title"]);
+            return getMyEbayItem(locals, itemId);
         });
 
         // Step 2: Await all promises in parallel
@@ -1470,22 +1467,23 @@ export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fro
         await Promise.all(orders.map(async (item: any, index: number) => {
             const itemData = itemResults[index];
 
-            if ('data' in itemData && itemData.status === 200 && itemData.data.GetItemResponse?.Item) {
-                const ebayItem = itemData.data.GetItemResponse.Item;
+            if ('ok' in itemData && itemData.ok) {
                 const itemId = getItemIdFromTransaction(item.TransactionArray?.Transaction);
                 if (!itemId) return;
 
                 const txns = item.TransactionArray.Transaction;
                 const txnArr = Array.isArray(txns) ? txns : [txns];
                 const txn = txnArr[0];
-                const pictures = ebayItem.PictureDetails?.PictureURL;
-                const picture = Array.isArray(pictures) ? pictures[0] : pictures;
+                const title = itemData.listing.sellerProduct?.title;
+                const picture = listingImageUrls(itemData.listing)[0];
+                const startAt = itemData.listing.listingTerms?.lifecycleTerms?.startAt;
+                const endAt = listingEndTime(itemData.listing);
 
                 const metaData: MetaDataModel = {
-                    ...(ebayItem.Title ? { title: String(ebayItem.Title) } : {}),
-                    ...(picture ? { pictureURL: String(picture) } : {}),
-                    soldTime: getOrderSoldTime(item, txn) ?? ebayItem.ListingDetails?.EndTime,
-                    listedTime: ebayItem.ListingDetails?.StartTime,
+                    ...(title ? { title } : {}),
+                    ...(picture ? { pictureURL: picture } : {}),
+                    soldTime: getOrderSoldTime(item, txn) ?? (endAt ? new Date(endAt) : undefined),
+                    listedTime: startAt ? new Date(startAt) : undefined,
                     soldPrice: txn?.TransactionPrice
                 };
 
@@ -1578,113 +1576,6 @@ export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fro
         return {
             status: 500,
             data: {}
-        };
-    }
-}
-
-export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSelector: string[], parserOptions: { parseTagValue?: boolean; htmlEntities?: boolean } = {}): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
-    // console.log(`getMyEbayItem called, using access token: ${locals.ebayAccessToken} and ItemID: ${ItemID}`);
-
-    const headers = {
-        'Content-Type': 'text/xml',
-        'Connection': 'Keep-Alive',
-        'X-EBAY-API-COMPATIBILITY-LEVEL': '1423',
-        'X-EBAY-API-DEV-NAME': env.EBAY_DEV_ID || '',
-        'X-EBAY-API-SITEID': '0',
-        'X-EBAY-API-CALL-NAME': 'GetItem',
-    };
-
-    // console.log('getMyEbayItem headers:', JSON.stringify(headers));
-
-    // Construct the OutputSelector string
-    let outputSelectorString = '';
-    for (let i = 0; i < OutputSelector.length; i++) {
-        outputSelectorString += `<OutputSelector>${OutputSelector[i]}</OutputSelector>`;
-    }
-
-    const xmlBody = `<?xml version="1.0" encoding="utf-8"?>
-    <GetItemRequest xmlns="urn:ebay:apis:eBLBaseComponents">
-        <RequesterCredentials>
-            <eBayAuthToken>${locals.ebayAccessToken}</eBayAuthToken>
-        </RequesterCredentials>
-        <ItemID>${ItemID}</ItemID>
-        <IncludeItemSpecifics>true</IncludeItemSpecifics>
-        <DetailLevel>ReturnAll</DetailLevel>
-        ${outputSelectorString}
-    </GetItemRequest>`;
-
-    // console.log('getMyEbayItem xmlBody:', xmlBody);
-
-    try {
-        const response = await fetch(env.EBAY_TRADING_API_ENDPOINT, {
-            method: 'POST',
-            headers: headers,
-            body: xmlBody
-        });
-
-        const data = await response.text();
-
-        if (response.ok) {
-            // Initialize the parser
-            const parser = new XMLParser(parserOptions);
-            const jsonData = parser.parse(data);
-            // console.log(`getMyEbayItem data: ${JSON.stringify(jsonData)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            // Update: Store sold items in the database
-            // See if any sold items were returned
-            if (!jsonData.GetItemResponse?.Item) {
-                console.log('No items found in the response.');
-                return {
-                    status: response.status,
-                    data: jsonData
-                };
-            }
-
-            // for (const item of jsonData.GetMyeBaySellingResponse.SoldList.ItemArray.Item) {
-            //     const itemId = item.ItemID;
-            //     const startDate = new Date(item.ListingDetails.StartTime);
-
-            //     const status = await insertSoldEbayItems(itemId, startDate);
-            //     if (status !== StatusCodes.OK) {
-            //         console.error(`Failed to insert sold eBay item for itemId:${itemId}`);
-            //         return {
-            //             status: 500,
-            //             data: {}
-            //         };
-            //     }
-
-            //     // Gather the metadata for the item and combine it into the returned JSON
-            //     const metadata = await getEbayMetadata(itemId);
-
-            //     if (metadata === StatusCodes) {
-            //         // Do nothing here, just a type guard
-            //     }
-            //     else {
-            //         // Must have gotten metadata back so combine the data into the item
-            //         item.Metadata = metadata;
-            //     }
-            // }
-
-            return {
-                status: response.status,
-                data: jsonData
-            };
-        } else {
-            // console.log(`getMyEbayItem data: ${JSON.stringify(data)}`);
-            // console.log(`getMyEbayItem response.status: ${JSON.stringify(response.status)}`);
-
-            return {
-                status: response.status,
-                message: data
-            };
-        }
-    } catch (error) {
-        console.error('Error getMyEbayItem:', error);
-        return {
-            status: 500,
-            message: error instanceof Error ? error.message : String(error),
-            transportError: true
         };
     }
 }
@@ -1817,19 +1708,6 @@ export type RelistDiscountOptions = {
     lastPrice?: number | null;
 };
 
-function describeGetItemFailure(
-    result: { status: number; data: any } | { status: number; message: string; transportError?: true }
-): string {
-    if ('message' in result && result.transportError) {
-        return `GetItem request failed: ${result.message}`;
-    }
-    const response = 'data' in result ? result.data?.GetItemResponse : undefined;
-    const details = 'message' in result
-        ? result.message
-        : JSON.stringify({ Ack: response?.Ack, Errors: response?.Errors });
-    return `GetItem failed (HTTP ${result.status}): ${details && details !== '{}' ? details : 'no error details returned'}`;
-}
-
 // `discountPercent` is a whole-number discount (0 = unchanged price); with `discount` it is applied to the live price but never below the floor.
 // End the prior listing before creating a replacement and moving its database references.
 export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId: string, discountPercent: number, discount?: RelistDiscountOptions): Promise<{ status: number; data: any; } | { status: number; message: string; requiresManualReview?: true; }> {
@@ -1851,45 +1729,38 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
     }
 
     // Fetch the live listing first so its current details and price are the basis for the replacement.
-    // Values are copied into the replacement, so keep them as text (leading zeros matter).
-    const itemData = await getMyEbayItem(locals, itemId, [], { parseTagValue: false, htmlEntities: true });
+    const itemData = await getMyEbayItem(locals, itemId, 'full');
 
-    if (!('data' in itemData) || itemData.status !== 200 || !itemData.data.GetItemResponse?.Item) {
+    if (!itemData.ok) {
         console.error('Failed to fetch item details from eBay API');
+        return { status: 400, message: itemData.message };
+    }
+
+    const { listing } = itemData;
+    console.log(`relistEbayItemsWithPriceChange: listing=${JSON.stringify(listing)}`);
+
+    const lifecycle = listing.listingTerms?.lifecycleTerms;
+    if (lifecycle?.listingStatus !== 'ACTIVE') {
         return {
             status: 400,
-            message: describeGetItemFailure(itemData)
+            message: `Listing ${itemId} was not relisted: its eBay status is ${lifecycle?.listingStatus || 'unknown'}, not ACTIVE`
         };
     }
-
-    const ebayItem = itemData.data.GetItemResponse.Item;
-    console.log(`relistEbayItemsWithPriceChange: ebayItem=${JSON.stringify(ebayItem)}`);
-
-    const listingStatus = ebayItem.SellingStatus?.ListingStatus;
-    if (listingStatus !== 'Active') {
-        return {
-            status: 400,
-            message: `Listing ${itemId} was not relisted: its eBay status is ${listingStatus || 'unknown'}, not Active`
-        };
-    }
-    if (String(ebayItem.SellingStatus?.ListingOnHold) === 'true' || String(ebayItem.SellingStatus?.AdminEnded) === 'true') {
-        return { status: 400, message: `Listing ${itemId} was not relisted: it is on hold or administratively ended` };
+    if (lifecycle.onHold) {
+        return { status: 400, message: `Listing ${itemId} was not relisted: it is on hold` };
     }
 
-    const quantitySoldValue = ebayItem.SellingStatus?.QuantitySold;
-    const quantitySold = typeof quantitySoldValue === 'string' && /^\d+$/.test(quantitySoldValue)
-        ? Number(quantitySoldValue)
-        : typeof quantitySoldValue === 'number' ? quantitySoldValue : NaN;
-    if (!Number.isSafeInteger(quantitySold) || quantitySold < 0) {
+    const soldQuantities = (listing.items ?? []).map((item) => item.itemTerms?.availability?.quantitySold);
+    if (!soldQuantities.length || !soldQuantities.every((sold) => typeof sold === 'number' && Number.isSafeInteger(sold) && sold >= 0)) {
         return { status: 400, message: `Listing ${itemId} was not relisted: eBay did not provide a valid quantity sold` };
     }
-    if (quantitySold > 0) {
+    if (soldQuantities.some((sold) => sold! > 0)) {
         return { status: 400, message: `Listing ${itemId} was not relisted: it has already sold` };
     }
 
-    const currentPrice = Number(ebayItem.SellingStatus.CurrentPrice);
+    const currentPrice = listingPrice(listing);
     console.log(`relistEbayItemsWithPriceChange: currentPrice=${currentPrice}`);
-    if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
+    if (currentPrice === undefined || currentPrice <= 0) {
         return {
             status: 400,
             message: 'Invalid current price returned from eBay API'
@@ -1911,7 +1782,7 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
 
     // Build the replacement before ending anything, so listings that cannot be copied stay live.
     const idempotencyKey = createHash('md5').update(`${locals.session?.userId}:${itemId}`).digest('hex');
-    const replacement = buildCreateListingInput(ebayItem, newPrice, idempotencyKey);
+    const replacement = buildCreateListingInput(listing, newPrice, idempotencyKey);
     if (!replacement.ok) {
         return { status: 400, message: `Listing ${itemId} was not relisted and is still live: ${replacement.message}` };
     }

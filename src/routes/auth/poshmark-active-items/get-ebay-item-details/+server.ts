@@ -1,5 +1,5 @@
 import { updatePoshmarkMetadata, getPoshmarkMetadataByPage, type MetaDataModel } from "$lib/server/DatabaseUtils";
-import { getMyEbayItem } from "$lib/server/ebayUtils";
+import { getMyEbayItem, listingCategoryName, listingImageUrls, listingPrice } from "$lib/server/ebaySellerListing";
 
 function cleanForPoshmark(html : string | undefined): string {
   if (!html) return "";
@@ -276,41 +276,27 @@ export const POST = async ({ request, locals }) => {
     const userId = locals?.session?.userId || '';
 
     // Call eBay API to get item details for each item in the parsed data
-    const itemData = await getMyEbayItem(locals, itemId, [
-      'Description', 
-      'ConditionDescription',
-      'ConditionID',
-      'Title',
-      'PictureDetails',
-      'PrimaryCategory',
-      'SellingStatus'
-    ]);
+    const itemData = await getMyEbayItem(locals, String(itemId), 'full');
 
-    if (!('data' in itemData) || itemData.status !== 200 || !itemData.data.GetItemResponse?.Item) {
+    if (!itemData.ok) {
         console.error('Failed to fetch item details from eBay API');
         return new Response(JSON.stringify({ message: 'Failed to fetch item details from eBay API' }), { status: 500 });
     }
 
-    const ebayItem = itemData.data.GetItemResponse.Item;
-    console.log(`POST: ebayItem=${JSON.stringify(ebayItem)}`);
+    const { listing } = itemData;
+    console.log(`POST: listing=${JSON.stringify(listing)}`);
 
-    const pictureURL = ebayItem.PictureDetails?.PictureURL;
-    const pictureURLs = Array.isArray(pictureURL)
-      ? pictureURL
-      : pictureURL
-        ? [pictureURL]
-        : [];
+    const product = listing.sellerProduct;
 
     // build the response.
     const responseData = {
-      title: ebayItem.Title,
-      pictureURL: pictureURLs,
+      title: product?.title ?? undefined,
+      pictureURL: listingImageUrls(listing),
       //   (ebayItem.ConditionDescription ? "\n\n" + "Condition:\n" + ebayItem.ConditionDescription : ""),
-      description: cleanForPoshmark(ebayItem.Description),
-      condition: mapEbayToPoshmarkCondition(ebayItem.ConditionID),
-      category: mapEbayCategoryToPoshmark(ebayItem.PrimaryCategory.CategoryID, ebayItem.PrimaryCategory.CategoryName),
-      // price: String(ebayItem.SellingStatus.CurrentPrice)
-      price: ebayItem.SellingStatus.CurrentPrice
+      description: cleanForPoshmark(product?.description ?? undefined),
+      condition: mapEbayToPoshmarkCondition(Number(product?.itemCondition?.itemConditionId)),
+      category: mapEbayCategoryToPoshmark(Number(product?.categories?.primaryCategory?.categoryId), listingCategoryName(listing)),
+      price: listingPrice(listing)
     };
 
     return new Response(JSON.stringify({ message: 'Item details fetched successfully', itemDetails: responseData }), { status: 200 });

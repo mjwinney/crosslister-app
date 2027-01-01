@@ -1,10 +1,10 @@
 /**
- * Converts a Trading `GetItem` item into Listing API `createListing` input.
+ * Converts a Listing API `sellerListings` listing (fetched with `full` detail) into `createListing` input.
  *
  * Only single-quantity, fixed price eBay US listings are supported. Anything that cannot be copied
  * faithfully is rejected, because the caller must know that before it ends the original listing.
- * The item must be parsed with string values, otherwise leading zeros (postal codes, SKUs) are lost.
  */
+import { listingImageUrls, type ReturnDetails, type SellerListing, type ShippingLocation } from './ebaySellerListing';
 
 export type CreateListingBuildResult =
 	| { ok: true; input: Record<string, unknown> }
@@ -16,22 +16,13 @@ function fail(reason: string): never {
 	throw new UnsupportedListing(reason);
 }
 
-function toArray(value: any): any[] {
-	if (value === undefined || value === null || value === '') return [];
-	return Array.isArray(value) ? value : [value];
-}
-
-function isTrue(value: unknown): boolean {
-	return String(value) === 'true';
-}
-
 function text(value: unknown): string | undefined {
 	return value === undefined || value === null || value === '' ? undefined : String(value);
 }
 
 function amount(value: unknown): number | undefined {
-	const parsed = Number(text(value));
-	return Number.isFinite(parsed) ? parsed : undefined;
+	const raw = text(value);
+	return raw === undefined || !Number.isFinite(Number(raw)) ? undefined : Number(raw);
 }
 
 function positive(value: unknown): number | undefined {
@@ -39,258 +30,241 @@ function positive(value: unknown): number | undefined {
 	return parsed !== undefined && parsed > 0 ? parsed : undefined;
 }
 
+function money(value: { original?: { value?: unknown } | null } | null | undefined): number | undefined {
+	return amount(value?.original?.value);
+}
+
 // Drops unset fields so eBay applies its own defaults; returns undefined for an empty object.
 function compact(fields: Record<string, unknown>): Record<string, unknown> | undefined {
-	const entries = Object.entries(fields).filter(([, value]) => value !== undefined && !(Array.isArray(value) && !value.length));
+	const entries = Object.entries(fields).filter(([, value]) =>
+		value !== undefined && value !== null && !(Array.isArray(value) && !value.length));
 	return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
-function duration(days: unknown, field: string): string | undefined {
-	const value = text(days)?.replace(/^Days_/, '');
-	if (value === undefined) return undefined;
-	if (!['0', '1', '2', '3', '4', '5', '6', '7', '10', '14', '15', '20', '25', '30', '40', '60'].includes(value)) {
-		fail(`${field} "${days}" is not supported`);
-	}
-	return `DAYS_${value}`;
+type Terms = NonNullable<SellerListing['listingTerms']>;
+type Fulfillment = NonNullable<Terms['listingFulfillmentTerms']>;
+
+function locations(values: ShippingLocation[] | null | undefined) {
+	return (values ?? []).flatMap((location) => compact(location) ?? []);
 }
 
-const PACKAGE_TYPES: Record<string, string> = {
-	None: 'NONE',
-	Letter: 'LETTER',
-	LargeEnvelope: 'LARGE_ENVELOPE',
-	PackageThickEnvelope: 'PACKAGE_THICK_ENVELOPE',
-	ParcelOrPaddedEnvelope: 'PARCEL_OR_PADDED_ENVELOPE',
-	USPSLargePack: 'USPS_LARGE_PACK',
-	USPSFlatRateEnvelope: 'USPS_FLAT_RATE_ENVELOPE',
-	UPSLetter: 'UPS_LETTER',
-	VeryLargePack: 'VERY_LARGE_PACK',
-	ExtraLargePack: 'EXTRA_LARGE_PACK',
-	PaddedBags: 'PADDED_BAGS',
-	ToughBags: 'TOUGH_BAGS',
-	ExpandableToughBags: 'EXPANDABLE_TOUGH_BAGS',
-	MailingBoxes: 'MAILING_BOXES',
-	Roll: 'ROLL',
-	Winepak: 'WINE_PAK',
-	BulkyGoods: 'BULKY_GOODS',
-	Furniture: 'FURNITURE'
-};
-
-const CONTINENTS: Record<string, string> = {
-	Africa: 'AFRICA',
-	Asia: 'ASIA',
-	Europe: 'EUROPE',
-	'North America': 'NORTH_AMERICA',
-	'South America': 'SOUTH_AMERICA'
-};
-
-const SHIPPING_REGIONS: Record<string, string> = {
-	Worldwide: 'WORLDWIDE',
-	Americas: 'AMERICAS',
-	EuropeanUnion: 'EUROPEAN_UNION',
-	'Middle East': 'MIDDLE_EAST',
-	'Southeast Asia': 'SOUTHEAST_ASIA',
-	Oceania: 'OCEANIA',
-	'Central America and Caribbean': 'CENTRAL_AMERICA_AND_CARIBBEAN',
-	'PO Box': 'PO_BOX',
-	'APO/FPO': 'APO_FPO',
-	'Alaska/Hawaii': 'ALASKA_HAWAII',
-	'US Protectorates': 'US_PROTECTORATES',
-	None: 'NONE'
-};
-
-function shippingLocation(value: unknown) {
-	const name = String(value);
-	if (CONTINENTS[name]) return { continent: CONTINENTS[name] };
-	if (SHIPPING_REGIONS[name]) return { sellerShippingRegion: SHIPPING_REGIONS[name] };
-	if (/^[A-Z]{2}$/.test(name)) return { country: name };
-	return fail(`shipping location "${name}" is not supported`);
+function duration(value: unknown): string | undefined {
+	return value === 'NOT_SPECIFIED' ? undefined : text(value);
 }
 
-function packageSpecifications(details: any) {
+function packageSpecifications(details: Fulfillment['packageSpecifications']) {
 	if (!details) return undefined;
-	const [length, width, height] = [details.PackageLength, details.PackageWidth, details.PackageDepth].map(positive);
-	const majorUnit = amount(details.WeightMajor);
-	const minorUnit = amount(details.WeightMinor);
-	const packageType = text(details.ShippingPackage);
-	if (packageType && !PACKAGE_TYPES[packageType]) fail(`package type "${packageType}" is not supported`);
+	const { length, width, height } = details.packageDimensions ?? {};
+	const majorUnit = amount(details.packageWeight?.majorUnit);
+	const minorUnit = amount(details.packageWeight?.minorUnit);
 
 	const specifications = compact({
-		irregularPackage: isTrue(details.ShippingIrregular) || undefined,
-		packageDimensions: length && width && height ? { length, width, height } : undefined,
-		packageType: packageType ? PACKAGE_TYPES[packageType] : undefined,
+		irregularPackage: details.irregularPackage || undefined,
+		packageDimensions: positive(length) && positive(width) && positive(height) ? { length, width, height } : undefined,
+		packageType: text(details.listingPackageType),
 		packageWeight: majorUnit || minorUnit ? compact({ majorUnit, minorUnit }) : undefined
 	});
-	return specifications && { measurementSystem: 'ENGLISH', ...specifications };
+	return specifications && { measurementSystem: details.listingUnitOfMeasure ?? 'ENGLISH', ...specifications };
 }
 
-const COST_TYPES: Record<string, [string, string]> = {
-	Flat: ['FLAT', 'FLAT'],
-	Calculated: ['CALCULATED', 'CALCULATED'],
-	FlatDomesticCalculatedInternational: ['FLAT', 'CALCULATED'],
-	CalculatedDomesticFlatInternational: ['CALCULATED', 'FLAT'],
-	NotSpecified: ['NOT_SPECIFIED', 'NOT_SPECIFIED']
-};
+function shippingTerms(fulfillment: Fulfillment | null | undefined) {
+	const terms = fulfillment?.shippingTerms;
+	if (!terms) return fail('the listing has no shipping details');
 
-function shippingTerms(item: any) {
-	const policyId = text(item.SellerProfiles?.SellerShippingProfile?.ShippingProfileID);
-	if (policyId) return { businessPolicy: { businessPolicyId: policyId } };
+	const policyId = text(terms.shippingBusinessPolicy?.businessPolicy?.businessPolicyId);
+	if (policyId) {
+		const overrideShippingOptions = (terms.shippingBusinessPolicy?.overrideShippingOptions ?? []).map((option) => compact({
+			rank: option.rank,
+			internationalShippingOption: option.internationalShippingOption,
+			shippingCost: money(option.shippingCostAmount),
+			additionalUnitShippingCost: money(option.additionalUnitShippingCostAmount)
+		}));
+		return { businessPolicy: compact({ businessPolicyId: policyId, overrideShippingOptions }) };
+	}
 
-	const details = item.ShippingDetails;
-	if (!details) return fail('the listing has no shipping details');
-	const shippingType = text(details.ShippingType) ?? '';
-	const costTypes = COST_TYPES[shippingType];
-	if (!costTypes) fail(`shipping type "${shippingType}" is not supported`);
+	const domesticType = text(terms.marketplaceShippingOptions?.shippingCostType);
+	const internationalType = text(terms.nonMarketplaceShippingOptions?.shippingCostType) ?? domesticType;
+	if (!domesticType) fail('the listing has no shipping cost type');
+	if (domesticType === 'FREIGHT' || internationalType === 'FREIGHT') fail('freight shipping is not supported');
 
-	const services = (options: any, international: boolean) => toArray(options).map((service, index) => compact({
-		shippingServiceCode: text(service.ShippingService),
-		rank: (amount(service.ShippingServicePriority) ?? index + 1) + (international ? 4 : 0),
-		shippingCost: costTypes[international ? 1 : 0] === 'FLAT'
-			? (isTrue(service.FreeShipping) ? 0 : amount(service.ShippingServiceCost))
-			: undefined,
-		additionalUnitShippingCost: costTypes[international ? 1 : 0] === 'FLAT' ? amount(service.ShippingServiceAdditionalCost) : undefined,
-		includedShipToLocations: international ? toArray(service.ShipToLocation).map(shippingLocation) : undefined
+	const services = (terms.shippingServices ?? []).map((service, index) => ({
+		source: service,
+		rank: service.rank ?? index + 1,
+		international: Boolean(service.includedShipToLocations?.length)
 	}));
-	const options = (international: boolean) => compact({
-		costType: costTypes[international ? 1 : 0],
-		packageHandlingCost: positive(international
-			? details.CalculatedShippingRate?.InternationalPackagingHandlingCosts
-			: details.CalculatedShippingRate?.PackagingHandlingCosts),
-		promotionalShipping: isTrue(international ? details.InternationalPromotionalShippingDiscount : details.PromotionalShippingDiscount) || undefined,
-		shippingRateTableId: text(international ? details.RateTableDetails?.InternationalRateTableId : details.RateTableDetails?.DomesticRateTableId),
-		combinedShippingRuleId: text(international ? details.InternationalShippingDiscountProfileID : details.ShippingDiscountProfileID)
+	const shippingServices = services.map(({ source, rank, international }) => {
+		const code = text(source.shippingService?.shippingServiceCode) ?? fail('a shipping service has no service code');
+		const flat = (international ? internationalType : domesticType) === 'FLAT';
+		let shippingCost = flat ? money(source.shippingCostAmount) : undefined;
+		if (flat && shippingCost === undefined) {
+			if (!fulfillment?.freeShippingAvailable || international) fail(`shipping service "${code}" has no flat shipping cost`);
+			shippingCost = 0;
+		}
+		return compact({
+			shippingServiceCode: code,
+			// International services rank after the domestic ones.
+			rank: international && rank <= 4 ? rank + 4 : rank,
+			shippingCost,
+			additionalUnitShippingCost: flat ? money(source.additionalUnitShippingCostAmount) : undefined,
+			includedShipToLocations: international ? locations(source.includedShipToLocations) : undefined
+		});
 	});
-	const international = services(details.InternationalShippingServiceOption, true);
+
+	const options = (international: boolean) => {
+		const source = international ? terms.nonMarketplaceShippingOptions : terms.marketplaceShippingOptions;
+		const preference = source?.shippingPreference;
+		return compact({
+			costType: international ? internationalType : domesticType,
+			packageHandlingCost: services
+				.filter((service) => service.international === international)
+				.map((service) => positive(money(service.source.listingPackageHandlingCost)))
+				.find((cost) => cost !== undefined),
+			promotionalShipping: preference?.promotionalShipping || undefined,
+			shippingRateTableId: text(preference?.shippingRateTableId),
+			combinedShippingRuleId: text(preference?.combinedShippingRuleId)
+		});
+	};
 
 	return compact({
-		handlingTimeDuration: duration(item.DispatchTimeMax, 'handling time'),
-		shippingServices: [...services(details.ShippingServiceOptions, false), ...international],
+		buyerResponsibleForShipping: terms.buyerResponsibleForShipping || undefined,
+		handlingTimeDuration: duration(terms.handlingTimeDuration),
+		shippingServices,
 		marketplaceShippingOptions: options(false),
-		nonMarketplaceShippingOptions: international.length ? options(true) : undefined,
-		includedShipToLocations: toArray(item.ShipToLocations).map(shippingLocation),
-		excludedShipToLocations: toArray(details.ExcludeShipToLocation).map(shippingLocation)
+		nonMarketplaceShippingOptions: services.some((service) => service.international) ? options(true) : undefined,
+		includedShipToLocations: locations(terms.includedShipToLocations),
+		excludedShipToLocations: locations(terms.excludedShipToLocations)
 	});
 }
 
-function returnOptions(policy: any, prefix: '' | 'International') {
-	const accepted = text(policy?.[`${prefix}ReturnsAcceptedOption`]);
-	if (!accepted) return undefined;
-	if (accepted !== 'ReturnsAccepted') return { returnAccepted: false };
-	const paidBy = text(policy[`${prefix}ShippingCostPaidByOption`]);
+function returnOptions(policy: ReturnDetails) {
+	if (policy?.returnAccepted == null) return undefined;
+	if (!policy.returnAccepted) return { returnAccepted: false };
 	return compact({
 		returnAccepted: true,
-		refundMethod: 'MONEY_BACK',
-		returnDuration: duration(policy[`${prefix}ReturnsWithinOption`], 'return period'),
-		returnShipmentInvoicee: paidBy?.toUpperCase()
+		refundMethod: text(policy.listingRefundMethod),
+		returnDuration: duration(policy.returnDuration),
+		returnShipmentInvoicee: text(policy.returnShipmentInvoicee)?.toUpperCase()
 	});
 }
 
-function returnTerms(item: any) {
-	const policyId = text(item.SellerProfiles?.SellerReturnProfile?.ReturnProfileID);
+function returnTerms(terms: Terms['listingReturnTerms']) {
+	const policyId = text(terms?.businessPolicy?.businessPolicyId);
 	if (policyId) return { businessPolicyId: policyId };
 	return compact({
-		domesticReturnTerms: returnOptions(item.ReturnPolicy, ''),
-		internationalReturnTerms: returnOptions(item.ReturnPolicy, 'International')
+		domesticReturnTerms: returnOptions(terms?.domesticReturnTerms),
+		internationalReturnTerms: returnOptions(terms?.internationalReturnTerms),
+		returnInstructions: text(terms?.returnInstructions)
 	});
 }
 
-function assertSupported(item: any) {
-	if (item.ListingType !== 'FixedPriceItem') fail(`only fixed price listings are supported, not "${item.ListingType}"`);
-	if (item.Site !== 'US') fail(`only eBay US listings are supported, not "${item.Site}"`);
-	const available = Number(item.Quantity) - Number(item.SellingStatus?.QuantitySold ?? 0);
-	if (available !== 1) fail(`only listings with 1 available item are supported (found ${available})`);
-	if (item.Variations) fail('listings with variations are not supported');
+function assertSupported(listing: SellerListing) {
+	const format = listing.listingTerms?.listingFormat;
+	if (format !== 'FIXED_PRICE') fail(`only fixed price listings are supported, not "${format}"`);
+	if (listing.marketplace !== 'EBAY_US') fail(`only eBay US listings are supported, not "${listing.marketplace}"`);
+	if (listing.__typename === 'VariationListing' || listing.items?.length !== 1) {
+		fail('listings with variations are not supported');
+	}
+	const available = listing.items![0].itemTerms?.availability?.quantityAvailable;
+	if (available !== 1) fail(`only listings with 1 available item are supported (found ${available ?? 'unknown'})`);
 
-	const uncopied = [
-		['vehicle compatibility', item.ItemCompatibilityList],
-		['a vehicle VIN or VRM', item.VIN ?? item.VRM],
-		['trading card condition descriptors', item.ConditionDescriptors],
-		['regulatory information', item.Regulatory],
+	const product = listing.sellerProduct;
+	const terms = listing.listingTerms;
+	const marketing = listing.items![0].itemTerms?.pricingTerms?.marketingPrice;
+	const uncopied = ([
+		['vehicle compatibility', product?.includesCompatibilities],
+		['a vehicle VIN or VRM', product?.motorVehicleIdentifier?.vin || product?.motorVehicleIdentifier?.vrm],
+		['trading card condition descriptors', product?.itemCondition?.conditionDescriptors?.length],
+		['regulatory information',
+			Object.entries(terms?.regulatory ?? {}).some(([key, value]) =>
+				key !== '__typename' && value != null && !(Array.isArray(value) && !value.length))],
 		['strikethrough or minimum advertised pricing',
-			positive(item.DiscountPriceInfo?.OriginalRetailPrice) ?? positive(item.DiscountPriceInfo?.MinimumAdvertisedPrice)],
-		['a lot size', positive(item.LotSize)]
-	].find(([, value]) => value !== undefined && value !== '');
+			positive(money(marketing?.originalRetailPrice)) ?? positive(money(marketing?.minimumAdvertisedPrice))],
+		['a lot size', positive(terms?.lotSize)]
+	] as [string, unknown][]).find(([, value]) => value);
 	if (uncopied) fail(`the listing has ${uncopied[0]}, which cannot be copied yet`);
 }
 
-function mapListing(item: any, price: number, idempotencyKey: string) {
-	assertSupported(item);
+function mapListing(listing: SellerListing, price: number, idempotencyKey: string) {
+	assertSupported(listing);
 
-	const title = text(item.Title) ?? fail('the listing has no title');
-	const description = text(item.Description) ?? fail('the listing has no description');
+	const product = listing.sellerProduct;
+	const terms: Terms = listing.listingTerms ?? {};
+	const item = listing.items![0];
+
+	const title = text(product?.title) ?? fail('the listing has no title');
+	const description = text(product?.description) ?? fail('the listing has no description');
 	// HTML descriptions already control their own layout; plain-text line breaks need HTML equivalents.
 	const listingDescription = /<\/?[a-z][\w:-]*(?:\s|\/?>)/i.test(description)
 		? description
 		: description.replace(/\r\n|\r|\n/g, '<br>');
-	const primaryCategoryId = text(item.PrimaryCategory?.CategoryID) ?? fail('the listing has no category');
-	const imageUrls = toArray(item.PictureDetails?.PictureURL).map((url) =>
-		String(url).replace(/^http:\/\/i\.ebayimg\.com\//, 'https://i.ebayimg.com/'));
+	const categories = product?.categories;
+	const primaryCategoryId = text(categories?.primaryCategory?.categoryId) ?? fail('the listing has no category');
+	const imageUrls = listingImageUrls(listing).map((url) =>
+		url.replace(/^http:\/\/i\.ebayimg\.com\//, 'https://i.ebayimg.com/'));
 	if (!imageUrls.length || !imageUrls.every((url) => url.startsWith('https://'))) fail('the listing needs https picture URLs');
-	const country = text(item.Country);
-	const postalCode = text(item.PostalCode);
-	const location = text(item.Location);
+	const country = text(terms.itemLocation?.country);
+	const postalCode = text(terms.itemLocation?.postalCode);
+	const location = text(terms.itemLocation?.location);
 	if (!country || !(postalCode || location)) fail('the listing has no item location');
 
 	// eBay uses 0 (and 1 for "Other") when no store category was chosen.
 	const storeCategory = (value: unknown) => ['0', '1'].includes(String(value)) ? undefined : text(value);
-	const identifiers = item.ProductListingDetails;
+	const identifiers = item.itemSellerProduct?.productIdentifiers;
 	const globalIdentifiers = compact({
-		upc: text(identifiers?.UPC),
-		ean: text(identifiers?.EAN),
-		isbn: text(identifiers?.ISBN)
+		upc: text(identifiers?.globalIdentifiers?.upc),
+		ean: text(identifiers?.globalIdentifiers?.ean),
+		isbn: text(identifiers?.globalIdentifiers?.isbn)
 	});
-	const ebayProductId = text(identifiers?.ProductReferenceID);
+	const ebayProductId = text(identifiers?.ebayProduct?.epid);
 	const condition = compact({
-		conditionId: text(item.ConditionID),
-		conditionDescription: text(item.ConditionDescription)
+		conditionId: text(product?.itemCondition?.itemConditionId),
+		conditionDescription: text(product?.itemCondition?.conditionDescription)
 	});
 
 	// Offer thresholds move with the price so a discount cannot make them invalid.
-	const priceRatio = price / Number(item.SellingStatus.CurrentPrice);
-	const threshold = (value: unknown) => {
+	const priceRatio = price / money(item.itemTerms?.pricingTerms?.fixedPrice)!;
+	const threshold = (value: number | undefined) => {
 		const original = positive(value);
 		return original === undefined ? undefined : Math.round(original * priceRatio * 100) / 100;
 	};
-	const bestOfferTerms = isTrue(item.BestOfferDetails?.BestOfferEnabled)
+	const bestOfferTerms = terms.bestOfferTerms?.acceptBestOffer
 		? compact({
 			bestOfferEnabled: true,
-			autoAcceptThreshold: threshold(item.ListingDetails?.BestOfferAutoAcceptPrice),
-			autoDeclineThreshold: threshold(item.ListingDetails?.MinimumBestOfferPrice)
+			autoAcceptThreshold: threshold(money(terms.bestOfferTerms.autoAcceptThresholdAmount)),
+			autoDeclineThreshold: threshold(money(terms.bestOfferTerms.autoDeclineThresholdAmount))
 		})
 		: undefined;
 
-	const salesTax = item.ShippingDetails?.SalesTax;
-	const salesTaxPercentage = positive(salesTax?.SalesTaxPercent);
-	const charityId = text(item.Charity?.CharityID);
-	const paymentPolicyId = text(item.SellerProfiles?.SellerPaymentProfile?.PaymentProfileID);
-	const visibility = toArray(item.CrossBorderTrade).map((region) =>
-		region === 'UK' ? 'UNITED_KINGDOM' : region === 'North America' ? 'NORTH_AMERICA' : undefined
-	).filter(Boolean);
+	const fulfillment = terms.listingFulfillmentTerms;
+	const tax = terms.taxTerms;
+	const salesTaxPercentage = positive(tax?.salesTaxPercentage);
+	const charityId = text(terms.charity?.charityOrganization?.charityOrganizationId);
+	const paymentPolicyId = text(terms.listingPaymentTerms?.businessPolicy?.businessPolicyId);
+	const sku = text(item.sku);
 
 	return compact({
 		idempotencyKey,
 		marketplace: 'EBAY_US',
-		sku: text(item.SKU),
+		sku,
 		// createListing tracks by SKU by default, which would require the SKU to be unique.
-		inventoryTrackingBySku: item.InventoryTrackingMethod === 'SKU',
+		inventoryTrackingBySku: Boolean(listing.inventoryTrackingBySku),
 		product: compact({
 			title,
 			description: listingDescription,
 			categories: compact({
 				primaryCategoryId,
-				secondaryCategoryId: text(item.SecondaryCategory?.CategoryID),
-				storePrimaryCategoryId: storeCategory(item.Storefront?.StoreCategoryID),
-				storeSecondaryCategoryId: storeCategory(item.Storefront?.StoreCategory2ID)
+				secondaryCategoryId: text(categories?.secondaryCategory?.categoryId),
+				storePrimaryCategoryId: storeCategory(categories?.storePrimaryCategory?.id),
+				storeSecondaryCategoryId: storeCategory(categories?.storeSecondaryCategory?.id)
 			}),
-			aspects: toArray(item.ItemSpecifics?.NameValueList).map((specific) => ({
-				name: String(specific.Name),
-				values: toArray(specific.Value).map(String)
-			})),
+			aspects: (product?.aspects ?? []).map((aspect) => ({ name: String(aspect.name), values: aspect.values ?? [] })),
 			imageUrls,
 			itemCondition: condition,
-			videoIds: toArray(item.VideoDetails?.VideoID).map(String)
+			videoIds: (product?.videos ?? []).flatMap((video) => video.videoId || [])
 		}),
 		listingItems: {
 			items: [compact({
+				sku,
 				itemTerms: {
 					availability: { quantityAvailable: 1 },
 					pricingTerms: { fixedPrice: price }
@@ -311,37 +285,43 @@ function mapListing(item: any, price: number, idempotencyKey: string) {
 			itemLocation: compact({ country, postalCode, location }),
 			bestOfferTerms,
 			fulfillmentTerms: compact({
-				packageSpecifications: packageSpecifications(item.ShippingPackageDetails),
-				shippingTerms: shippingTerms(item)
+				digitalDeliverySupported: fulfillment?.digitalDeliverySupported || undefined,
+				globalShippingSupported: fulfillment?.globalShippingSupported || undefined,
+				packageSpecifications: packageSpecifications(fulfillment?.packageSpecifications),
+				shippingTerms: shippingTerms(fulfillment)
 			}),
-			returnTerms: returnTerms(item),
+			returnTerms: returnTerms(terms.listingReturnTerms),
 			paymentTerms: paymentPolicyId ? { businessPolicyId: paymentPolicyId } : undefined,
-			hideParticipation: isTrue(item.PrivateListing) || undefined,
-			internationalSiteVisibility: visibility,
+			hideParticipation: terms.hideParticipation || undefined,
+			internationalSiteVisibility: terms.internationalSiteVisibility,
 			buyerRestrictions: compact({
-				quantityLimitPerBuyer: positive(item.QuantityRestrictionPerBuyer?.MaximumQuantity),
-				disableBuyerRestrictions: isTrue(item.DisableBuyerRequirements) || undefined
+				quantityLimitPerBuyer: positive(terms.buyerRestrictions?.quantityLimitPerBuyer),
+				disableBuyerRestrictions: terms.buyerRestrictions?.disableBuyerRestrictions || undefined
 			}),
-			charity: charityId ? { charityOrganizationId: charityId, donationPercentage: amount(item.Charity.DonationPercent) } : undefined,
+			charity: charityId
+				? { charityOrganizationId: charityId, donationPercentage: amount(terms.charity?.donationPercentage) }
+				: undefined,
 			taxTerms: compact({
-				salesTaxTableUsed: isTrue(item.UseTaxTable) || undefined,
+				salesTaxTableUsed: tax?.salesTaxTableUsed || undefined,
 				salesTaxPercentage,
-				salesTaxJurisdictionId: salesTaxPercentage ? text(salesTax.SalesTaxState) : undefined,
-				salesTaxApplicableToShipping: salesTaxPercentage ? isTrue(salesTax.ShippingIncludedInTax) : undefined,
-				vatPercentage: positive(item.VATDetails?.VATPercent)
+				salesTaxJurisdictionId: salesTaxPercentage ? text(tax?.salesTaxJurisdictionId) : undefined,
+				salesTaxApplicableToShipping: salesTaxPercentage ? Boolean(tax?.salesTaxApplicableToShipping) : undefined,
+				vatPercentage: positive(tax?.vatPercentage)
 			}),
 			visualEnhancements: compact({
-				subtitle: text(item.SubTitle),
-				galleryPlus: item.PictureDetails?.GalleryType === 'Plus' || undefined,
-				boldTitle: toArray(item.ListingEnhancement).includes('BoldTitle') || undefined
+				subtitle: text(terms.visualEnhancements?.subtitle),
+				galleryPlus: terms.visualEnhancements?.galleryPlus || undefined,
+				boldTitle: terms.visualEnhancements?.boldTitle || undefined
 			})
 		})
 	}) as Record<string, unknown>;
 }
 
-export function buildCreateListingInput(item: any, price: number, idempotencyKey: string): CreateListingBuildResult {
+export function buildCreateListingInput(
+	listing: SellerListing, price: number, idempotencyKey: string
+): CreateListingBuildResult {
 	try {
-		return { ok: true, input: mapListing(item, price, idempotencyKey) };
+		return { ok: true, input: mapListing(listing, price, idempotencyKey) };
 	} catch (error) {
 		if (error instanceof UnsupportedListing) return { ok: false, message: error.message };
 		throw error;

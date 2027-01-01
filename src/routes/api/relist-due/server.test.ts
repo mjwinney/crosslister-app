@@ -250,7 +250,6 @@ describe('relist-due with a discount', () => {
 			sellerUsername: 'seller',
 			accessTokenPresent: true,
 			accessTokenLast4: 'cret',
-			tradingApiHost: expect.any(String),
 			graphqlApiHost: expect.any(String),
 			relistStatus: 400,
 			requiresManualReview: false,
