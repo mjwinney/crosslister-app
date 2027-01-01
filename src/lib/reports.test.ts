@@ -111,6 +111,47 @@ describe('eBay report profit', () => {
         expect(getEbayReportProfit({ ...line, cogs: null, missingCogs: true })).toBe(-21.17);
     });
 
+    it('excludes a refund funding transfer from an existing ledger while keeping it visible', () => {
+        const [line] = buildReportLines([{
+            ...row,
+            purchasePrice: 21,
+            transactionLedger: {
+                calculationVersion: 2, netAmount: 93.04, totalRefunds: -182.55,
+                transactions: [
+                    { transactionType: 'TRANSFER', transactionId: 'REFUND_CHARGE-6649398870', description: 'TRANSFER', amount: 160.47 },
+                    { transactionType: 'CREDIT', description: 'Credit', amount: 213.12 },
+                    { transactionType: 'DISPUTE', description: 'DISPUTE', amount: -213.12 }
+                ]
+            }
+        }]);
+        expect(line.ledgerNet).toBe(-67.43);
+        expect(getEbayReportProfit(line)).toBe(-67.43);
+        expect(summarizeEbayReportProfit([line]).profit).toBe(-67.43);
+        expect(line.transactions[0]).toEqual(expect.objectContaining({
+            description: 'Refund funding transfer (excluded from earnings)', amount: 160.47
+        }));
+    });
+
+    it('deducts purchase cost from a refunded order with only an outbound label', () => {
+        const [line] = buildReportLines([{
+            ...row,
+            purchasePrice: 3,
+            transactionLedger: {
+                calculationVersion: 2, netAmount: 4.9, totalRefunds: -2.18,
+                transactions: [
+                    { transactionType: 'TRANSFER', transactionId: 'REFUND_CHARGE-123', description: 'TRANSFER', amount: 2.18 },
+                    { transactionType: 'REFUND', description: 'Refund', amount: -2.18, transactionDate: '2026-02-25T19:42:46Z' },
+                    { transactionType: 'SHIPPING_LABEL', description: 'Shipping Label', amount: -7.52, transactionDate: '2026-02-20T00:18:25Z' },
+                    { transactionType: 'SALE', description: 'Order Sale', amount: 12.42 }
+                ]
+            }
+        }]);
+        expect(line.ledgerNet).toBe(2.72);
+        expect(getEbayReportProfit(line)).toBe(-0.28);
+        expect(summarizeEbayReportProfit([line]).profit).toBe(-0.28);
+        expect(getEbayReportProfit({ ...line, cogs: 5 })).toBe(-2.28);
+    });
+
     it('deducts purchase cost for non-refunded orders and recalculates edits', () => {
         const [line] = buildReportLines([{
             ...row, transactionLedger: { calculationVersion: 2, netAmount: 100, totalRefunds: 0 }

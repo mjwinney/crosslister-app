@@ -22,10 +22,9 @@ const SALES_COLUMNS: Column[] = [
 ];
 const REFUND_COLUMNS: Column[] = [
     { title: 'Date', width: 60, align: 'left' },
-    { title: 'Item / ledger entry', width: 170, align: 'left' },
+    { title: 'Item / ledger entry', width: 250, align: 'left' },
     { title: 'Original sale', width: 75, align: 'right' },
     { title: 'Refund', width: 75, align: 'right' },
-    { title: 'COGS (ref.)', width: 80, align: 'right' },
     { title: 'Profit / entry', width: 80, align: 'right' }
 ];
 
@@ -95,6 +94,10 @@ export function renderEbayReportPdf(
         y = doc.y + 2;
         doc.text('Missing purchase costs are treated as $0 in profit calculations.', left, y);
         y = doc.y + 2;
+        doc.text('Refunds: one label before the refund assumes the buyer kept the item; purchase cost is deducted.', left, y);
+        y = doc.y + 2;
+        doc.text('Other refunded orders do not deduct purchase cost. Label evidence is not proof of a return.', left, y);
+        y = doc.y + 2;
         doc.text('Refresh is limited to recent orders (90 days); older ledger data may be out of date.', left, y);
         y = doc.y + 8;
 
@@ -118,25 +121,24 @@ export function renderEbayReportPdf(
         summary(sales);
         y += 12;
 
-        section('Refunded orders (purchase cost not deducted)', REFUND_COLUMNS);
+        section('Refunded orders', REFUND_COLUMNS);
         for (const line of refunds) {
             const profit = getEbayReportProfit(line);
             row([
                 formatSaleDate(line.soldTime, timeZone), line.title, formatMoney(line.sales),
                 line.refundAmount === null ? 'Unknown' : formatMoney(line.refundAmount),
-                line.cogs === null ? 'Missing' : formatMoney(line.cogs),
                 formatMoney(profit)
             ]);
             for (const transaction of line.transactions) {
-                row(['', `Ledger: ${transaction.description}`, '', '', '', formatMoney(transaction.amount)]);
+                row(['', `Ledger: ${transaction.description}`, '', '', formatMoney(transaction.amount)]);
             }
         }
         const refundProfit = summarizeEbayReportProfit(refunds);
-        row(['Profit', `${refunds.length} refunded item(s)`, '', '', '', formatMoney(refundProfit.profit)], true);
+        row(['Profit', `${refunds.length} refunded item(s)`, '', '', formatMoney(refundProfit.profit)], true);
         const combined = summarizeEbayReportProfit(lines);
         row([
             'Combined', 'Profit / loss',
-            '', '', '', formatMoney(combined.profit)
+            '', '', formatMoney(combined.profit)
         ], true);
         doc.end();
     });

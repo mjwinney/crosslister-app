@@ -7,6 +7,7 @@ import { MAX_DISCOUNT_PERCENT, nextDiscountPrice, validateRelistDiscount } from 
 import { fetchListingSearchPage, type ListingCursor, type ListingSearchItem, type ListingSearchPage } from './ebayListingSearch';
 import { buildCreateListingInput } from './ebayCreateListing';
 import { createHash } from 'node:crypto';
+import { isRefundFundingTransfer } from '$lib/soldProfit';
 
 interface Success<T> {
     status: 'success';
@@ -108,7 +109,9 @@ export function buildTransactionLedger(financeTransactions: any[] | null, orderI
 
         transactions.push(record);
 
-        if (transactionType === 'SALE') {
+        if (isRefundFundingTransfer(record)) {
+            continue;
+        } else if (transactionType === 'SALE') {
             totalSaleAmount += amount;
         } else if (transactionType === 'REFUND') {
             totalRefunds += amount;
@@ -129,7 +132,7 @@ export function buildTransactionLedger(financeTransactions: any[] | null, orderI
     }
 
     return {
-        calculationVersion: 2,
+        calculationVersion: 3,
         transactions,
         totalSaleAmount: totalSaleAmount / 100,
         totalRefunds: totalRefunds / 100,
@@ -142,6 +145,7 @@ export function buildTransactionLedger(financeTransactions: any[] | null, orderI
 
 // Get human-readable description for a transaction
 export function getTransactionDescription(txn: any): string {
+    if (isRefundFundingTransfer(txn)) return 'Refund funding transfer (excluded from earnings)';
     const type = txn.transactionType ?? 'UNKNOWN';
     const feeType = txn.feeType ?? '';
 

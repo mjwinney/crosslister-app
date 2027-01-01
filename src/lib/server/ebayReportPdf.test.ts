@@ -46,12 +46,29 @@ describe('eBay report PDF', () => {
         await renderEbayReportPdf('2026 Year to Date', lines, 'UTC');
 
         expect(pdf.text.filter((value) => value === 'Returned jacket')).toHaveLength(1);
-        expect(pdf.text).toContain('Refunded orders (purchase cost not deducted)');
+        expect(pdf.text).toContain('Refunded orders');
+        expect(pdf.text).not.toContain('COGS (ref.)');
         expect(pdf.text).toContain('Ledger: Refund');
         expect(pdf.text).toContain('-$21.17');
         expect(pdf.text).toContain('Unknown order');
         expect(pdf.text).toContain('$174.28');
         expect(pdf.text).toContain('$248.11');
+    });
+
+    it('prints the purchase-cost-adjusted profit for a presumed kept item', async () => {
+        const lines = buildReportLines([{
+            itemId: 'clock', title: 'Clock', soldTime: new Date('2026-02-19T13:20:55Z'),
+            soldPrice: 15, purchasePrice: 3, feePrice: 2.58, addFeeGeneral: 0, finalShippingCost: -7.52,
+            transactionLedger: {
+                calculationVersion: 3, netAmount: 2.72, totalRefunds: -2.18,
+                transactions: [
+                    { description: 'Shipping Label', transactionType: 'SHIPPING_LABEL', amount: -7.52, transactionDate: '2026-02-20T00:18:25Z' },
+                    { description: 'Refund', transactionType: 'REFUND', amount: -2.18, transactionDate: '2026-02-25T19:42:46Z' }
+                ]
+            }
+        }]);
+        await renderEbayReportPdf('2026', lines, 'UTC');
+        expect(pdf.text).toContain('-$0.28');
     });
 
     it('renders a real multipage PDF with refund details', async () => {

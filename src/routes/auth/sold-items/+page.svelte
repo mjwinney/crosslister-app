@@ -366,6 +366,12 @@
 							<div style="flex: 0 0 124px;"></div>
 							<div class="flex-1">
 								<h4 class="mb-2">Return Details</h4>
+								<p class="auth-muted">
+									The buyer-kept-item outcome is only an assumption; the ledger does not confirm whether the buyer kept the item.
+									Purchase cost is deducted only when there is exactly one outgoing SHIPPING_LABEL debit before the first REFUND debit,
+									with no other SHIPPING_LABEL or RETURN_LABEL_CHARGE entries. Missing purchase costs are treated as $0; enter them
+									in Purchase Price above.
+								</p>
 								<table class="auth-table auth-table-compact">
 									<tbody>
 										<tr>

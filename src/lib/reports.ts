@@ -1,5 +1,5 @@
 // Shared by reporting pages, dashboard stats, and PDF routes; keep free of server-only imports.
-import { calculateLedgerProfit } from './soldProfit';
+import { calculateLedgerProfit, isRefundFundingTransfer, normalizeTransactionLedger, type LedgerTransaction } from './soldProfit';
 
 export type ReportPeriod = 'ytd' | 'lastYear';
 export type ReportSortOrder = 'oldest' | 'latest';
@@ -22,7 +22,7 @@ export type ReportRow = {
         calculationVersion?: number;
         netAmount?: number;
         totalRefunds?: number;
-        transactions?: { description: string; amount: number }[];
+        transactions?: (LedgerTransaction & { description: string })[];
     };
 };
 
@@ -49,7 +49,7 @@ export type ReportTotals = {
 export type EbayReportLine = ReportLine & {
     ledgerNet: number | null;
     refundAmount: number | null;
-    transactions: { description: string; amount: number }[];
+    transactions: (LedgerTransaction & { description: string })[];
 };
 
 const round2 = (value: number) => Math.round(value * 100) / 100 || 0;
@@ -155,10 +155,10 @@ export function getReportRange(
 // Shipping is the seller's label cost less what the buyer paid, so it is the negative of finalShippingCost.
 export function buildReportLines(rows: ReportRow[]): EbayReportLine[] {
     return rows.map((row) => {
-        const ledger = row.transactionLedger;
+        const ledger = row.transactionLedger && normalizeTransactionLedger(row.transactionLedger);
         const net = ledger?.netAmount;
         const refunds = ledger?.totalRefunds;
-        const usableNet = ledger?.calculationVersion === 2 &&
+        const usableNet = (ledger?.calculationVersion === 2 || ledger?.calculationVersion === 3) &&
             typeof net === 'number' && Number.isFinite(net);
         const usableRefunds = usableNet &&
             typeof refunds === 'number' && Number.isFinite(refunds);
@@ -174,14 +174,18 @@ export function buildReportLines(rows: ReportRow[]): EbayReportLine[] {
             missingCogs: !row.purchasePrice,
             ledgerNet: usableNet ? net : null,
             refundAmount: usableRefunds ? Math.abs(refunds) : null,
-            transactions: usableNet ? ledger.transactions ?? [] : []
+            transactions: usableNet ? (ledger.transactions ?? []).map((transaction) =>
+                isRefundFundingTransfer(transaction)
+                    ? { ...transaction, description: 'Refund funding transfer (excluded from earnings)' }
+                    : transaction
+            ) : []
         };
     });
 }
 
 export function getEbayReportProfit(line: EbayReportLine): number {
     const ledgerProfit = line.ledgerNet === null ? undefined : calculateLedgerProfit(
-        { netAmount: line.ledgerNet, totalRefunds: line.refundAmount ?? undefined },
+        { netAmount: line.ledgerNet, totalRefunds: line.refundAmount ?? undefined, transactions: line.transactions },
         line.cogs
     );
     const profit = ledgerProfit ?? (line.sales - (line.cogs ?? 0) - line.fees - line.shipping);

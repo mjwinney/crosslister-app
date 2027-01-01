@@ -8,6 +8,7 @@ import { EbayReportSync } from './models/ebay-report-sync';
 import { PoshmarkItemMetadata } from './models/poshmark-item-metadata';
 import { getRelistAt } from '$lib/relistSchedule';
 import { getDashboardDateRanges } from '$lib/reports';
+import { normalizeTransactionLedger } from '$lib/soldProfit';
 import type { Document } from 'mongodb';
 
 let cachedDb: mongoose.Connection | null = null; // Cache for the database connection
@@ -783,8 +784,8 @@ function mapEbayMetadata(metaData: Document): MetaDataModel {
         shippingLabelCost: metaData.sold?.shippingLabelCost ?? metaData.shippingLabelCost ?? undefined,
         addFeeGeneral: metaData.sold?.addFeeGeneral ?? metaData.addFeeGeneral ?? undefined,
         finalShippingCost: metaData.sold?.finalShippingCost ?? metaData.finalShippingCost ?? undefined,
-        transactionLedger: metaData.sold?.transactionLedger?.calculationVersion === 2
-            ? metaData.sold.transactionLedger : undefined,
+        transactionLedger: [2, 3].includes(metaData.sold?.transactionLedger?.calculationVersion)
+            ? normalizeTransactionLedger(metaData.sold.transactionLedger) : undefined,
         originalListedAt: metaData?.originalListedAt || undefined,
         currentListedAt: metaData?.currentListedAt || undefined,
         relist: metaData.relist ?? undefined

@@ -281,8 +281,11 @@
 	<section class="refund-section" aria-labelledby="refund-heading">
 		<h3 id="refund-heading">Refunded orders</h3>
 		<p class="section-note">
-			These returned/refunded orders are separate from sales totals. Purchase cost is shown as a reference only and
-			is not deducted from refunded-order profit.
+			These returned/refunded orders are separate from sales totals. The buyer-kept-item outcome is only an
+			assumption; the ledger does not confirm whether the buyer kept the item. Purchase cost is deducted only
+			when there is exactly one outgoing SHIPPING_LABEL debit before the first REFUND debit, with no other
+			SHIPPING_LABEL or RETURN_LABEL_CHARGE entries. Missing purchase costs are treated as $0; enter them via
+			the Sold Items page.
 		</p>
 
 		{#if refundedLines.length === 0}
@@ -297,7 +300,6 @@
 							<th scope="col">Item</th>
 							<th class="num" scope="col">Original sale</th>
 							<th class="num" scope="col">Refund</th>
-							<th class="num" scope="col">Purchase cost reference</th>
 							<th class="num" scope="col">Profit</th>
 							<th scope="col">Ledger transactions</th>
 						</tr>
@@ -310,35 +312,6 @@
 									<td>{line.title}</td>
 									<td class="num">{formatMoney(line.sales)}</td>
 									<td class="num">{line.refundAmount === null ? 'Unknown' : formatMoney(line.refundAmount)}</td>
-									<td
-										class="num cogs-cell"
-										onfocusout={() => saveCogs(line.itemId)}
-										onkeydown={(e) => {
-											if (e.key === 'Enter') e.currentTarget.querySelector('input')?.blur();
-										}}
-									>
-										<label
-											class="sr-only"
-											for={`refund-cogs-${line.itemId}-${line.soldTime.getTime()}`}
-										>
-											Purchase cost reference for {line.title}; not deducted from refunded-order profit
-										</label>
-										<CurrencyInput
-											bind:value={cogsByItem[line.itemId]}
-											id={`refund-cogs-${line.itemId}-${line.soldTime.getTime()}`}
-											disabled={savingCogs[line.itemId]}
-											currency="USD"
-											locale="en-US"
-											isNegativeAllowed={false}
-											inputClasses={{
-												unformatted: 'auth-field',
-												formatted: 'auth-field',
-												formattedPositive: 'auth-field',
-												formattedNegative: 'auth-field'
-											}}
-										/>
-										{@render cogsFeedback(line)}
-									</td>
 									<td class="num">{formatMoney(profit)}</td>
 									<td>
 										<details class="screen-only">
@@ -354,7 +327,7 @@
 					</tbody>
 					<tfoot>
 						<tr>
-							<th scope="row" colspan="5">Refunded-order profit subtotal</th>
+							<th scope="row" colspan="4">Refunded-order profit subtotal</th>
 							<th class="num">{formatMoney(refundedProfit.profit)}</th>
 							<th>For returned orders with recorded refunds</th>
 						</tr>
@@ -480,7 +453,6 @@
 		margin: 0.25rem 0;
 	}
 
-	.ledger-note,
 	.section-note {
 		max-width: 80ch;
 	}

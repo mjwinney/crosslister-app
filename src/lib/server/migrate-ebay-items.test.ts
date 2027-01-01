@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { startTestMongo, stopTestMongo } from '../../test/mongo';
 import { sellerListingsResponse } from '../../test/sellerListing';
 import { env } from '$env/dynamic/private';
+import { buildReportLines, getEbayReportProfit } from '$lib/reports';
 
 await startTestMongo();
 const database = await import('./DatabaseUtils');
@@ -601,6 +602,44 @@ describe('transaction ledger', () => {
 		expect(ledger?.netAmount).toBe(-13.70);
 	});
 
+	it('excludes refund funding transfers from newly built and previously saved ledgers', async () => {
+		const amounts = [
+			['SHIPPING_LABEL', 'label-1', -21.31],
+			['TRANSFER', 'REFUND_CHARGE-6649398870', 160.47],
+			['CREDIT', 'DISPUTE_HOLD_REVERSE-1', 213.12],
+			['REFUND', 'refund-1', -182.55],
+			['SHIPPING_LABEL', 'label-2', -3.21],
+			['DISPUTE', 'DISPUTE_HOLD-1', -213.12],
+			['SHIPPING_LABEL', 'label-3', -42.51],
+			['SALE', 'sale-1', 182.15]
+		] as const;
+		const transactions = amounts.map(([transactionType, transactionId, amount]) => ({
+			transactionType, transactionId, bookingEntry: amount < 0 ? 'DEBIT' : 'CREDIT',
+			amount: { value: Math.abs(amount).toFixed(2), currency: 'USD' }
+		}));
+		const ledger = buildTransactionLedger(transactions, 'order-1');
+		expect(ledger).toMatchObject({
+			calculationVersion: 3, totalOtherAmount: 0, totalShippingLabels: -67.03,
+			totalRefunds: -182.55, netAmount: -67.43
+		});
+		expect(ledger?.transactions).toHaveLength(8);
+		expect(ledger?.transactions[1].description).toBe('Refund funding transfer (excluded from earnings)');
+
+		await client.db().collection('ebayitemmetadatas').insertOne({
+			userId, itemId: 'return', purchasePrice: 21, sold: {
+				soldTime,
+				transactionLedger: { ...ledger, calculationVersion: 2, totalOtherAmount: 160.47, netAmount: 93.04 }
+			}
+		});
+		expect(await database.getEbayMetadata(userId, 'return')).toMatchObject({
+			ok: true, data: { transactionLedger: { calculationVersion: 3, totalOtherAmount: 0, netAmount: -67.43 } }
+		});
+		const report = await database.getEbaySoldItemsForReport(userId, from, to);
+		if (!report.ok) throw new Error('Expected report rows');
+		expect(report.data).toHaveLength(1);
+		expect(getEbayReportProfit(buildReportLines(report.data)[0])).toBe(-67.43);
+	});
+
 	it('handles a partial refund with selective fee credit', async () => {
 		const transactions = [
 			{
@@ -705,7 +744,7 @@ describe('transaction ledger', () => {
 		expect(metadata).toMatchObject({
 			purchasePrice: 40,
 			transactionLedger: {
-				calculationVersion: 2, totalRefunds: -205.3, totalShippingLabels: -10.56,
+				calculationVersion: 3, totalRefunds: -205.3, totalShippingLabels: -10.56,
 				totalFees: 0, totalOtherAmount: 0, netAmount: -10.96
 			}
 		});
