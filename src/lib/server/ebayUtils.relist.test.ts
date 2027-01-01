@@ -10,6 +10,7 @@ const locals = { ebayAccessToken: 'token', session: { userId: 'user-1' } } as un
 let livePrice: number | string;
 let liveTitle: string;
 let liveType: string;
+let descriptionXml: string;
 let listingStatus: string | null;
 let quantitySold: string | null;
 let quantity: string;
@@ -22,6 +23,7 @@ beforeEach(() => {
 	livePrice = 100;
 	liveTitle = 'Test item';
 	liveType = 'FixedPriceItem';
+	descriptionXml = '&lt;p&gt;Nice&lt;/p&gt;';
 	listingStatus = 'Active';
 	quantitySold = '0';
 	quantity = '1';
@@ -42,7 +44,7 @@ beforeEach(() => {
 			}
 			if (name === 'GetItem') {
 				const xml = `<GetItemResponse><Ack>Success</Ack><Item><Title>${liveTitle}</Title><SellingStatus><CurrentPrice currencyID="USD">${livePrice}</CurrentPrice>${listingStatus === null ? '' : `<ListingStatus>${listingStatus}</ListingStatus>`}${quantitySold === null ? '' : `<QuantitySold>${quantitySold}</QuantitySold>`}${listingOnHold ? '<ListingOnHold>true</ListingOnHold>' : ''}</SellingStatus>
-					<ListingType>${liveType}</ListingType><Site>US</Site><Quantity>${quantity}</Quantity><Description>&lt;p&gt;Nice&lt;/p&gt;</Description>
+					<ListingType>${liveType}</ListingType><Site>US</Site><Quantity>${quantity}</Quantity><Description>${descriptionXml}</Description>
 					<PrimaryCategory><CategoryID>123</CategoryID></PrimaryCategory><Country>US</Country><PostalCode>02134</PostalCode>
 					<PictureDetails><PictureURL>https://i.ebayimg.com/a.jpg</PictureURL></PictureDetails>
 					<SellerProfiles><SellerShippingProfile><ShippingProfileID>55</ShippingProfileID></SellerShippingProfile></SellerProfiles></Item></GetItemResponse>`;
@@ -334,6 +336,16 @@ describe('relistEbayItemsWithPriceChange without discount options', () => {
 		liveTitle = 'Test item 🔥';
 		await relistEbayItemsWithPriceChange(locals, 'item-1', 0);
 		expect(createInput().product.title).toBe('Test item 🔥');
+	});
+
+	it.each([
+		['CDATA', '<![CDATA[First line\nSecond line\n\nLast line]]>', 'First line<br>Second line<br><br>Last line'],
+		['XML character references', 'First line&#13;&#10;Second line&#10;Last line', 'First line<br>Second line<br>Last line'],
+		['HTML', '&lt;div&gt;First line&lt;br&gt;Second line&lt;/div&gt;\n&lt;p&gt;Last line&lt;/p&gt;', '<div>First line<br>Second line</div>\n<p>Last line</p>']
+	])('preserves %s description formatting in the replacement', async (_label, xml, expected) => {
+		descriptionXml = xml;
+		expect(await relistEbayItemsWithPriceChange(locals, 'item-1', 0)).toMatchObject({ status: 200 });
+		expect(createInput().product.description).toBe(expected);
 	});
 
 	it('applies a plain discount to the live price', async () => {

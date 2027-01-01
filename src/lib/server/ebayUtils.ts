@@ -1582,7 +1582,7 @@ export async function getMyEbayOrdersDates(locals: App.Locals, toDate: Date, fro
     }
 }
 
-export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSelector: string[], parserOptions: { parseTagValue?: boolean } = {}): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
+export async function getMyEbayItem(locals: App.Locals, ItemID: string, OutputSelector: string[], parserOptions: { parseTagValue?: boolean; htmlEntities?: boolean } = {}): Promise<{ status: number; data: any; } | { status: number; message: string; transportError?: true; }> {
     // console.log(`getMyEbayItem called, using access token: ${locals.ebayAccessToken} and ItemID: ${ItemID}`);
 
     const headers = {
@@ -1852,7 +1852,7 @@ export async function relistEbayItemsWithPriceChange(locals: App.Locals, itemId:
 
     // Fetch the live listing first so its current details and price are the basis for the replacement.
     // Values are copied into the replacement, so keep them as text (leading zeros matter).
-    const itemData = await getMyEbayItem(locals, itemId, [], { parseTagValue: false });
+    const itemData = await getMyEbayItem(locals, itemId, [], { parseTagValue: false, htmlEntities: true });
 
     if (!('data' in itemData) || itemData.status !== 200 || !itemData.data.GetItemResponse?.Item) {
         console.error('Failed to fetch item details from eBay API');

@@ -217,6 +217,10 @@ function mapListing(item: any, price: number, idempotencyKey: string) {
 
 	const title = text(item.Title) ?? fail('the listing has no title');
 	const description = text(item.Description) ?? fail('the listing has no description');
+	// HTML descriptions already control their own layout; plain-text line breaks need HTML equivalents.
+	const listingDescription = /<\/?[a-z][\w:-]*(?:\s|\/?>)/i.test(description)
+		? description
+		: description.replace(/\r\n|\r|\n/g, '<br>');
 	const primaryCategoryId = text(item.PrimaryCategory?.CategoryID) ?? fail('the listing has no category');
 	const imageUrls = toArray(item.PictureDetails?.PictureURL).map((url) =>
 		String(url).replace(/^http:\/\/i\.ebayimg\.com\//, 'https://i.ebayimg.com/'));
@@ -270,7 +274,7 @@ function mapListing(item: any, price: number, idempotencyKey: string) {
 		inventoryTrackingBySku: item.InventoryTrackingMethod === 'SKU',
 		product: compact({
 			title,
-			description,
+			description: listingDescription,
 			categories: compact({
 				primaryCategoryId,
 				secondaryCategoryId: text(item.SecondaryCategory?.CategoryID),
