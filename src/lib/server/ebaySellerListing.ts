@@ -148,8 +148,8 @@ export type SellerListing = {
 	items?: Maybe<SellerListingItem[]>;
 };
 
-// `summary` covers titles, pictures, dates and prices; `full` adds everything needed to copy a listing.
-export type ListingDetail = 'summary' | 'full';
+// `prelisting` fetches crosslisting details; `full` adds everything needed to copy an eBay listing.
+export type ListingDetail = 'summary' | 'prelisting' | 'full';
 
 export type SellerListingResult =
 	| { ok: true; listing: SellerListing }
@@ -165,6 +165,17 @@ const SUMMARY_FIELDS = `
 	listingId
 	sellerProduct { title images { ebayImageUrl externalImageUrl order } }
 	listingTerms { listingFormat lifecycleTerms { startAt actualEndAt scheduledEndAt } }
+	items { itemTerms { pricingTerms { fixedPrice ${AMOUNT} auctionPrice { startingBidPrice ${AMOUNT} } } } }`;
+
+const PRELISTING_FIELDS = `
+	listingId
+	sellerProduct {
+		title description
+		images { ebayImageUrl externalImageUrl order }
+		itemCondition { itemConditionId }
+		categories { primaryCategory { categoryId name ancestors { name } } }
+	}
+	listingTerms { listingFormat }
 	items { itemTerms { pricingTerms { fixedPrice ${AMOUNT} auctionPrice { startingBidPrice ${AMOUNT} } } } }`;
 
 const FULL_FIELDS = `
@@ -352,7 +363,8 @@ export async function getMyEbayItem(
 	};
 	try {
 		// A copy of a listing must be complete, but a summary can do without whatever eBay could not resolve.
-		const result = await request(detail === 'full' ? FULL_FIELDS : SUMMARY_FIELDS, detail === 'summary');
+		const fields = detail === 'full' ? FULL_FIELDS : detail === 'prelisting' ? PRELISTING_FIELDS : SUMMARY_FIELDS;
+		const result = await request(fields, detail === 'summary');
 		if (!result.ok || result.listing.listingTerms?.listingFormat !== 'AUCTION') return result;
 
 		// eBay returns an error when auction data is requested for other formats, so it is fetched separately.

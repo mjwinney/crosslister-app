@@ -276,7 +276,7 @@ export const POST = async ({ request, locals }) => {
     const userId = locals?.session?.userId || '';
 
     // Call eBay API to get item details for each item in the parsed data
-    const itemData = await getMyEbayItem(locals, String(itemId), 'full');
+    const itemData = await getMyEbayItem(locals, String(itemId), 'prelisting');
 
     if (!itemData.ok) {
         console.error('Failed to fetch item details from eBay API');

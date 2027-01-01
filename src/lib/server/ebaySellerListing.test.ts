@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getMyEbayItem, listingPrice } from './ebaySellerListing';
 import { sellerListing, sellerListingsResponse } from '../../test/sellerListing';
+import { POST as activeItemsPost } from '../../routes/auth/active-items/get-ebay-item-details/+server';
+import { POST as poshmarkItemsPost } from '../../routes/auth/poshmark-active-items/get-ebay-item-details/+server';
 
 const locals = { ebayAccessToken: 'test-token' } as App.Locals;
 afterEach(() => vi.unstubAllGlobals());
@@ -18,7 +20,7 @@ describe('getMyEbayItem auction data', () => {
 		expect(queries(fetchMock)[0]).not.toContain('auctionDataSummary');
 	});
 
-	it('is fetched separately for an auction and supplies the current price', async () => {
+	it.each(['summary', 'prelisting'] as const)('is fetched separately for a %s auction and supplies the current price', async (detail) => {
 		const listing = sellerListing();
 		listing.listingTerms.listingFormat = 'AUCTION';
 		const leadingBid = { bidAmount: { original: { value: '42' } } };
@@ -29,9 +31,48 @@ describe('getMyEbayItem auction data', () => {
 			})));
 		vi.stubGlobal('fetch', fetchMock);
 
-		const result = await getMyEbayItem(locals, 'item-1');
+		const result = await getMyEbayItem(locals, 'item-1', detail);
 
 		expect(result.ok && listingPrice(result.listing)).toBe(42);
 		expect(queries(fetchMock)[1]).toContain('auctionDataSummary');
+	});
+});
+
+describe('Poshmark prelisting', () => {
+	it.each([
+		['active items', activeItemsPost],
+		['Poshmark active items', poshmarkItemsPost]
+	])('fetches the fields needed by %s without requesting unsupported tracking data', async (_label, post) => {
+		const listing = sellerListing();
+		const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+			const query = JSON.parse(String(init.body)).query as string;
+			if (query.includes('inventoryTrackingBySku')) {
+				return Response.json({ errors: [{ message: 'Cannot query field "inventoryTrackingBySku".' }] }, { status: 400 });
+			}
+			return Response.json(sellerListingsResponse(listing));
+		});
+		vi.stubGlobal('fetch', fetchMock);
+		const form = new FormData();
+		form.set('itemId', JSON.stringify('item-1'));
+
+		const event = { request: new Request('http://localhost', { method: 'POST', body: form }), locals };
+		const response = await post(event as Parameters<typeof activeItemsPost>[0] & Parameters<typeof poshmarkItemsPost>[0]);
+
+		expect(response.status).toBe(200);
+		expect(await response.json()).toMatchObject({
+			itemDetails: {
+				title: 'Test item',
+				description: 'Nice',
+				pictureURL: ['https://i.ebayimg.com/a.jpg', 'http://i.ebayimg.com/b.jpg'],
+				condition: 'Good',
+				category: expect.any(Object),
+				price: 100
+			}
+		});
+		const query = queries(fetchMock)[0];
+		for (const field of ['title', 'description', 'images', 'itemConditionId', 'categoryId', 'ancestors', 'fixedPrice']) {
+			expect(query).toContain(field);
+		}
+		expect(query).not.toContain('inventoryTrackingBySku');
 	});
 });
